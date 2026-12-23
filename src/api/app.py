@@ -16,12 +16,23 @@
 # - Path(__file__).resolve().parent.parent: Bu dosyanın bulunduğu klasörden src/web'e ulaşır.
 # ==============================================================================
 
+import hashlib
+import hmac
+import html
+import mimetypes
 import secrets
+import threading
+import time
+
+# Windows ortamında .js dosyalarının 'text/plain' olarak sunulup X-Content-Type-Options: nosniff
+# nedeniyle tarayıcıda engellenmesini önlemek için MIME tiplerini açıkça kaydediyoruz.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import MemorySaver
@@ -30,7 +41,7 @@ from pydantic import BaseModel, Field
 from src.config.llm_factory import _is_missing_key, get_llm
 from src.config.settings import get_settings
 from src.db.repository import SQLiteRepository
-from src.db.seed import seed_database
+from src.db.seed import seed_database, seed_database_if_empty
 from src.eval import run_evaluation_suite
 from src.graph import (
     build_procurement_graph,
@@ -51,53 +62,72 @@ TENANT_CATALOG = {
     "tenant_beta": {"tenant_id": "tenant_beta", "name": "Beta Medikal Cihazlar Ltd."},
 }
 
-# Demo giriş ekranı için önceden tanımlı şirket kullanıcı hesapları
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    """Parolayı rastgele tuz (salt) ile PBKDF2-HMAC-SHA256 kullanarak hashler."""
+    actual_salt = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), actual_salt, 100_000)
+    return f"{actual_salt.hex()}:{digest.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """Girilen parolayı sabit zamanlı karşılaştırma (hmac.compare_digest) ile doğrular."""
+    try:
+        salt_hex, digest_hex = stored_hash.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return hmac.compare_digest(actual, expected)
+
+
+# Demo giriş ekranı için önceden tanımlı şirket kullanıcı hesapları (tuzlu hash ile)
 DEMO_ACCOUNTS = {
     "alpha_admin": {
         "username": "alpha_admin",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_alpha",
         "user_name": "Selin Admin",
         "role": "admin",
     },
     "alpha_approver": {
         "username": "alpha_approver",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_alpha",
         "user_name": "Ahmet Müdür",
         "role": "approver",
     },
     "alpha_operator": {
         "username": "alpha_operator",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_alpha",
         "user_name": "Ece Operatör",
         "role": "operator",
     },
     "alpha_viewer": {
         "username": "alpha_viewer",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_alpha",
         "user_name": "Ali İzleyici",
         "role": "viewer",
     },
     "beta_admin": {
         "username": "beta_admin",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_beta",
         "user_name": "Burak Beta Admin",
         "role": "admin",
     },
     "beta_approver": {
         "username": "beta_approver",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_beta",
         "user_name": "Deniz Beta Müdür",
         "role": "approver",
     },
     "beta_operator": {
         "username": "beta_operator",
-        "password": "1234",
+        "password_hash": _hash_password("1234"),
         "tenant_id": "tenant_beta",
         "user_name": "Mert Beta Operatör",
         "role": "operator",
@@ -107,48 +137,41 @@ DEMO_ACCOUNTS = {
 
 # ------------------------------------------------------------------------------
 # HTTP İSTEK ŞEMALARI (Pydantic v2 Request Modelleri)
+# Kimlik, rol ve şirket bilgisi asla istemciden alınmaz; oturumdan okunur.
 # ------------------------------------------------------------------------------
 class StartWorkflowRequest(BaseModel):
     """Tarayıcıdan 'Ajanları Başlat' butonuna basıldığında gelen JSON verisi."""
 
-    tenant_id: str = Field(..., min_length=1)
-    product_id: str = Field(..., min_length=1)
-    user_name: str = Field(default="Ece Operatör", min_length=1)
-    role: RoleType = Field(default="operator")
+    product_id: str = Field(..., min_length=1, max_length=64)
     use_live_llm: bool = Field(default=False)
 
 
 class ApprovalDecisionRequest(BaseModel):
     """Tarayıcıdan 'Onayla' veya 'Reddet' butonuna basıldığında gelen JSON verisi."""
 
-    tenant_id: str = Field(..., min_length=1)
-    user_name: str = Field(default="Ahmet Müdür", min_length=1)
-    role: RoleType = Field(default="approver")
     decision: Literal["approved", "rejected"]
-    comment: Optional[str] = Field(default=None)
+    comment: Optional[str] = Field(default=None, max_length=500)
 
 
 class ConsumeStockRequest(BaseModel):
     """Kontrol Merkezi'nde stok düşürme simülasyonu için gelen JSON verisi."""
 
-    user_name: str = Field(default="Ece Operatör", min_length=1)
-    role: RoleType = Field(default="operator")
-    quantity: int = Field(..., gt=0, description="Düşülecek stok adedi")
+    quantity: int = Field(..., gt=0, le=100_000, description="Düşülecek stok adedi")
 
 
 class LoginRequest(BaseModel):
-    """Kullanıcı girişi veya tek tıkla demo hesabı seçimi için istek modeli."""
+    """Kullanıcı girişi veya (yalnızca demo modunda) tek tıkla demo hesabı seçimi için istek modeli."""
 
-    username: str = Field(..., min_length=1)
-    password: Optional[str] = Field(default=None)
+    username: str = Field(..., min_length=1, max_length=64)
+    password: Optional[str] = Field(default=None, max_length=128)
     quick_login: bool = Field(default=False)
 
 
 class ImpersonateRequest(BaseModel):
-    """Yalnızca Admin rolünün jüri demosu için rol değiştirmesini sağlayan istek modeli."""
+    """Yalnızca demo modunda Admin rolünün rol/şirket geçişi yapmasını sağlayan istek modeli."""
 
     target_role: RoleType
-    target_tenant_id: Optional[str] = Field(default=None)
+    target_tenant_id: Optional[str] = Field(default=None, max_length=64)
 
 
 # ------------------------------------------------------------------------------
@@ -195,8 +218,21 @@ class AppRuntime:
         db_path: Optional[str] = None,
         contracts_dir: Optional[str] = None,
         chroma_persist_dir: Optional[str] = None,
+        demo_mode: Optional[bool] = None,
+        session_ttl_seconds: Optional[int] = None,
     ) -> None:
         self.settings = get_settings()
+        self.demo_mode: bool = (
+            demo_mode if demo_mode is not None else self.settings.demo_mode
+        )
+        self.session_ttl_seconds: int = (
+            session_ttl_seconds
+            if session_ttl_seconds is not None
+            else self.settings.session_ttl_seconds
+        )
+        self.login_max_attempts: int = self.settings.login_max_attempts
+        self.login_window_seconds: int = self.settings.login_window_seconds
+
         resolved_db = db_path if db_path is not None else self.settings.database_path
         resolved_contracts = contracts_dir if contracts_dir is not None else self.settings.contracts_dir
         # Testlerde ":memory:" kullanıldığında ChromaDB'yi de bellek içi (None) tutarız
@@ -207,7 +243,7 @@ class AppRuntime:
         )
 
         self.repo = SQLiteRepository(db_path=resolved_db)
-        seed_database(self.repo)
+        seed_database_if_empty(self.repo)
         self.store, _ = ingest_contracts(
             contracts_dir=resolved_contracts,
             persist_directory=resolved_chroma,
@@ -227,6 +263,20 @@ class AppRuntime:
         self.sessions: dict[str, dict] = {}
         # Giriş yapan kullanıcıların doğrulanmış token -> oturum bilgisi haritası
         self.auth_sessions: dict[str, dict] = {}
+        # IP / istemci bazlı başarısız giriş deneme zaman damgaları (rate limiting)
+        self._login_attempts: dict[str, list[float]] = {}
+        # Eşzamanlı onay yarışını (race condition) engelleyen thread_id bazlı kilitler
+        self._decision_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def get_decision_lock(self, thread_id: str) -> threading.Lock:
+        """Aynı thread_id için gelen eşzamanlı onay isteklerini atomik sıraya koyar."""
+        with self._locks_guard:
+            lock = self._decision_locks.get(thread_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._decision_locks[thread_id] = lock
+            return lock
 
     def is_gemini_configured(self) -> bool:
         """Geçerli bir GEMINI_API_KEY tanımlıysa True döndürür."""
@@ -264,37 +314,67 @@ class AppRuntime:
         self.live_graph = None
         self.sessions.clear()
 
+    def check_login_rate_limit(self, client_key: str) -> None:
+        """Zaman penceresi içindeki başarısız giriş sayısı sınırı aştıysa 429 döndürür."""
+        now = time.monotonic()
+        cutoff = now - self.login_window_seconds
+        recent = [ts for ts in self._login_attempts.get(client_key, []) if ts > cutoff]
+        self._login_attempts[client_key] = recent
+        if len(recent) >= self.login_max_attempts:
+            raise HTTPException(
+                status_code=429,
+                detail="Çok fazla başarısız giriş denemesi. Lütfen bir süre sonra tekrar deneyin.",
+            )
+
+    def record_failed_login(self, client_key: str) -> None:
+        """Başarısız giriş denemesini hız sınırı penceresine kaydeder."""
+        now = time.monotonic()
+        cutoff = now - self.login_window_seconds
+        recent = [ts for ts in self._login_attempts.get(client_key, []) if ts > cutoff]
+        recent.append(now)
+        self._login_attempts[client_key] = recent
+
+    def clear_login_attempts(self, client_key: str) -> None:
+        """Başarılı giriş sonrası hız sınırı sayacını sıfırlar."""
+        self._login_attempts.pop(client_key, None)
+
+    def get_valid_session(self, authorization: Optional[str]) -> dict:
+        """
+        Bearer token'ı doğrular ve süresi dolmamış sunucu oturumunu döndürür.
+        Token yoksa, geçersizse veya süresi dolmuşsa 401 fırlatır.
+        """
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="Kimlik doğrulama gerekli.")
+        token = authorization.split(" ", 1)[1].strip()
+        if not token:
+            raise HTTPException(status_code=401, detail="Kimlik doğrulama gerekli.")
+        session = self.auth_sessions.get(token)
+        if session is None:
+            raise HTTPException(status_code=401, detail="Oturum geçersiz veya süresi dolmuş.")
+        if time.time() > session["expires_at"]:
+            self.auth_sessions.pop(token, None)
+            raise HTTPException(status_code=401, detail="Oturum süresi doldu; lütfen tekrar giriş yapın.")
+        return session
+
     def resolve_context(
         self,
         authorization: Optional[str],
-        requested_tenant_id: str,
-        fallback_user_name: str,
-        fallback_role: RoleType,
+        requested_tenant_id: Optional[str] = None,
     ) -> TenantContext:
         """
-        Eğer Authorization Bearer token verilmişse sunucudaki gerçek oturumdan
-        kimlik kartı (TenantContext) üretir; böylece istemci rolünü sahteyle yükseltemez.
-        Token yoksa (ör. doğrudan API testlerinde) verilen parametreleri kullanır.
+        Yalnızca sunucudaki doğrulanmış oturumdan kimlik kartı (TenantContext) üretir.
+        İstemciden gelen rol/kullanıcı adı asla kabul edilmez.
         """
-        if authorization and authorization.lower().startswith("bearer "):
-            token = authorization.split(" ", 1)[1].strip()
-            session = self.auth_sessions.get(token)
-            if session is None:
-                raise HTTPException(status_code=401, detail="Oturum geçersiz veya süresi dolmuş.")
-            if session["active_tenant_id"] != requested_tenant_id:
-                raise PermissionError(
-                    f"Cross-Tenant yetki ihlali: Oturumunuz '{session['active_tenant_id']}' "
-                    f"şirketine ait; '{requested_tenant_id}' verisine erişemezsiniz!"
-                )
-            return TenantContext(
-                tenant_id=session["active_tenant_id"],
-                user_name=session["active_user_name"],
-                role=session["active_role"],
+        session = self.get_valid_session(authorization)
+        if requested_tenant_id is not None and session["active_tenant_id"] != requested_tenant_id:
+            raise PermissionError(
+                f"Cross-Tenant yetki ihlali: Oturumunuz '{session['active_tenant_id']}' "
+                f"şirketine ait; '{requested_tenant_id}' verisine erişemezsiniz!"
             )
         return TenantContext(
-            tenant_id=requested_tenant_id,
-            user_name=fallback_user_name,
-            role=fallback_role,
+            tenant_id=session["active_tenant_id"],
+            user_name=session["active_user_name"],
+            role=session["active_role"],
         )
 
 
@@ -302,20 +382,49 @@ def create_app(
     db_path: Optional[str] = None,
     contracts_dir: Optional[str] = None,
     chroma_persist_dir: Optional[str] = None,
+    demo_mode: Optional[bool] = None,
+    session_ttl_seconds: Optional[int] = None,
 ) -> FastAPI:
     """FastAPI uygulamasını kurar, tüm API uç noktalarını ve statik web dosyalarını bağlar."""
-    app = FastAPI(
-        title="Multi-Tenant Agentic Procurement SaaS",
-        description="5 Uzman Ajan + Hybrid RAG + HITL + RBAC + Observability Web Demo API",
-        version="0.1.0",
-    )
     runtime = AppRuntime(
         db_path=db_path,
         contracts_dir=contracts_dir,
         chroma_persist_dir=chroma_persist_dir,
+        demo_mode=demo_mode,
+        session_ttl_seconds=session_ttl_seconds,
+    )
+    app = FastAPI(
+        title="Multi-Tenant Agentic Procurement SaaS",
+        description="5 Uzman Ajan + Hybrid RAG + HITL + RBAC + Observability Web Demo API",
+        version="0.1.0",
+        docs_url="/docs" if runtime.demo_mode else None,
+        redoc_url="/redoc" if runtime.demo_mode else None,
+        openapi_url="/openapi.json" if runtime.demo_mode else None,
     )
     # Testlerde runtime durumuna kolay erişim için app.state üzerinde saklıyoruz
     app.state.runtime = runtime
+
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next):
+        """Tüm HTTP yanıtlarına temel güvenlik başlıklarını (CSP, X-Frame-Options vb.) ekler."""
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; "
+            "frame-src 'self' blob:; "
+            "connect-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'; "
+            "form-action 'self'"
+        )
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     # Statik CSS / JS dosyalarını /static adresinden sun
     if WEB_DIR.exists():
@@ -334,16 +443,22 @@ def create_app(
 
     @app.get("/api/health")
     def health_check() -> dict:
-        """Sunucunun ayakta olduğunu ve Gemini API anahtarı durumunu bildirir."""
+        """Sunucunun ayakta olduğunu, demo modunu ve Gemini API anahtarı durumunu bildirir."""
         return {
             "status": "ok",
+            "demo_mode": runtime.demo_mode,
             "gemini_configured": runtime.is_gemini_configured(),
             "tenants": list(TENANT_CATALOG.values()),
         }
 
     @app.get("/api/auth/accounts")
     def list_demo_accounts() -> dict:
-        """Giriş ekranında tek tıkla seçilebilecek demo hesaplarını (şifresiz) listeler."""
+        """Yalnızca DEMO_MODE=true iken giriş ekranındaki hızlı demo hesaplarını listeler."""
+        if not runtime.demo_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Demo modu kapalıyken demo hesap listesi erişime kapalıdır.",
+            )
         return {
             "accounts": [
                 {
@@ -357,14 +472,28 @@ def create_app(
         }
 
     @app.post("/api/auth/login")
-    def login_endpoint(payload: LoginRequest) -> dict:
-        """Kullanıcıyı doğrular ve sunucu taraflı güvenli oturum token'ı üretir."""
+    def login_endpoint(payload: LoginRequest, request: Request) -> dict:
+        """Kullanıcıyı tuzlu parola hashi ve hız sınırı (rate limit) ile doğrular."""
+        client_key = request.client.host if request.client else "unknown"
+        runtime.check_login_rate_limit(client_key)
+
+        if payload.quick_login and not runtime.demo_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Demo modu kapalıyken hızlı giriş kullanılamaz.",
+            )
+
         account = DEMO_ACCOUNTS.get(payload.username.strip())
         if account is None:
-            raise HTTPException(status_code=401, detail="Geçersiz kullanıcı adı.")
-        if not payload.quick_login and payload.password != account["password"]:
-            raise HTTPException(status_code=401, detail="Hatalı şifre (demo şifresi: 1234).")
+            runtime.record_failed_login(client_key)
+            raise HTTPException(status_code=401, detail="Geçersiz kullanıcı adı veya şifre.")
 
+        if not payload.quick_login:
+            if not payload.password or not _verify_password(payload.password, account["password_hash"]):
+                runtime.record_failed_login(client_key)
+                raise HTTPException(status_code=401, detail="Geçersiz kullanıcı adı veya şifre.")
+
+        runtime.clear_login_attempts(client_key)
         token = secrets.token_urlsafe(24)
         session_data = {
             "base_username": account["username"],
@@ -374,6 +503,7 @@ def create_app(
             "active_tenant_id": account["tenant_id"],
             "active_user_name": account["user_name"],
             "active_role": account["role"],
+            "expires_at": time.time() + runtime.session_ttl_seconds,
         }
         runtime.auth_sessions[token] = session_data
         return {"token": token, **session_data}
@@ -384,16 +514,16 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """
-        Yalnızca 'admin' olarak giriş yapmış kullanıcının jüri demosu amacıyla
-        roller (veya şirketler) arasında geçiş yapmasına izin verir.
-        Diğer roller bu uç noktayı çağırmaya çalışırsa HTTP 403 alır!
+        Yalnızca DEMO_MODE=true iken ve 'admin' olarak giriş yapmış kullanıcının
+        roller/şirketler arasında geçiş yapmasına izin verir.
         """
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(status_code=401, detail="Oturum token'ı gerekli.")
-        token = authorization.split(" ", 1)[1].strip()
-        session = runtime.auth_sessions.get(token)
-        if session is None:
-            raise HTTPException(status_code=401, detail="Geçersiz veya süresi dolmuş oturum.")
+        if not runtime.demo_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Demo modu kapalıyken rol veya şirket geçişi yapılamaz.",
+            )
+
+        session = runtime.get_valid_session(authorization)
 
         if session["base_role"] != "admin":
             raise HTTPException(
@@ -417,6 +547,7 @@ def create_app(
         session["active_role"] = payload.target_role
         session["active_tenant_id"] = target_tenant
         session["active_user_name"] = role_names[payload.target_role]
+        token = authorization.split(" ", 1)[1].strip() if authorization else ""
         return {"token": token, **session}
 
     @app.post("/api/auth/logout")
@@ -430,8 +561,6 @@ def create_app(
     @app.get("/api/tenants/{tenant_id}/dashboard")
     def get_tenant_dashboard(
         tenant_id: str,
-        user_name: str = Query(default="Kullanıcı"),
-        role: RoleType = Query(default="viewer"),
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """Seçilen şirketin ürünlerini, aktif oturumlarını ve resmi siparişlerini döndürür."""
@@ -439,7 +568,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
 
         try:
-            ctx = runtime.resolve_context(authorization, tenant_id, user_name, role)
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
                 action="view",
@@ -480,14 +609,13 @@ def create_app(
     ) -> dict:
         """Kritik ürün için 5 ajanlı satın alma sürecini başlatır (HITL noktasında duraklar)."""
         try:
-            ctx = runtime.resolve_context(
-                authorization, payload.tenant_id, payload.user_name, payload.role
-            )
+            session = runtime.get_valid_session(authorization)
+            ctx = runtime.resolve_context(authorization)
             graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
             mode = "live_gemini" if payload.use_live_llm else "offline"
             thread_id, state = start_procurement_workflow(
                 graph=graph,
-                tenant_id=payload.tenant_id,
+                tenant_id=ctx.tenant_id,
                 product_id=payload.product_id,
                 max_retries=runtime.settings.max_procurement_retries,
                 context=ctx,
@@ -503,6 +631,7 @@ def create_app(
             tracer=runtime.tracer,
             mode=mode,
         )
+        serialized["initiated_by_username"] = session["base_username"]
         serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
         runtime.sessions[thread_id] = serialized
         return serialized
@@ -513,49 +642,75 @@ def create_app(
         payload: ApprovalDecisionRequest,
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
-        """Duraklatılmış oturumu RBAC + Cross-Tenant kontrolüyle onaylar veya reddeder."""
-        existing = runtime.sessions.get(thread_id)
-        use_live = bool(existing and existing.get("mode") == "live_gemini")
-        try:
-            ctx = runtime.resolve_context(
-                authorization, payload.tenant_id, payload.user_name, payload.role
-            )
-            graph = runtime.get_graph(use_live_llm=use_live)
-            final_state = resume_procurement_approval(
-                graph=graph,
-                thread_id=thread_id,
-                tenant_id=payload.tenant_id,
-                decision=payload.decision,
-                approver_name=ctx.user_name,
-                comment=payload.comment,
-                context=ctx,
-            )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        """Duraklatılmış oturumu atomik kilit, SoD ve RBAC + Cross-Tenant kontrolüyle onaylar/reddeder."""
+        with runtime.get_decision_lock(thread_id):
+            existing = runtime.sessions.get(thread_id)
+            use_live = bool(existing and existing.get("mode") == "live_gemini")
+            try:
+                session = runtime.get_valid_session(authorization)
+                ctx = runtime.resolve_context(authorization)
 
-        mode = existing.get("mode", "offline") if existing else "offline"
-        serialized = _serialize_state(
-            thread_id=thread_id,
-            state=final_state,
-            tracer=runtime.tracer,
-            mode=mode,
-        )
-        serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
-        runtime.sessions[thread_id] = serialized
-        return serialized
+                # Önce RBAC rol kontrolü: Yalnızca approver/admin onay ekranında karar verebilir
+                if ctx.role not in ("approver", "admin"):
+                    raise PermissionError(
+                        f"Rol yetki ihlali (RBAC): '{ctx.user_name}' (rol='{ctx.role}') "
+                        "'approve_order' işlemini yapma yetkisine sahip değil!"
+                    )
+
+                # Görevler Ayrılığı (Separation of Duties): Başlatan kişi kendi sürecini onaylayamaz!
+                # Yalnızca DEMO_MODE=true iken tek-admin demo akışı için istisna tanınır.
+                if (
+                    existing is not None
+                    and existing.get("initiated_by_username") == session["base_username"]
+                    and not (runtime.demo_mode and session["base_role"] == "admin")
+                ):
+                    raise PermissionError(
+                        "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız satın alma sürecini onaylayamazsınız!"
+                    )
+
+                graph = runtime.get_graph(use_live_llm=use_live)
+                final_state = resume_procurement_approval(
+                    graph=graph,
+                    thread_id=thread_id,
+                    tenant_id=ctx.tenant_id,
+                    decision=payload.decision,
+                    approver_name=ctx.user_name,
+                    comment=payload.comment,
+                    context=ctx,
+                )
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+            mode = existing.get("mode", "offline") if existing else "offline"
+            serialized = _serialize_state(
+                thread_id=thread_id,
+                state=final_state,
+                tracer=runtime.tracer,
+                mode=mode,
+            )
+            if existing is not None and "initiated_by_username" in existing:
+                serialized["initiated_by_username"] = existing["initiated_by_username"]
+            serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
+            runtime.sessions[thread_id] = serialized
+            return serialized
 
     @app.get("/api/traces/{thread_id}")
     def get_trace_endpoint(
         thread_id: str,
-        tenant_id: str = Query(..., min_length=1),
+        authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """Belirli bir oturuma ait ajan süre çubuğu (WorkflowTracer) kayıtlarını döndürür."""
+        try:
+            ctx = runtime.resolve_context(authorization)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
         session = runtime.sessions.get(thread_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Oturum bulunamadı: '{thread_id}'")
-        if session["tenant_id"] != tenant_id:
+        if session["tenant_id"] != ctx.tenant_id:
             raise HTTPException(
                 status_code=403,
                 detail=(
@@ -565,21 +720,20 @@ def create_app(
             )
         spans = [
             s.model_dump()
-            for s in runtime.tracer.get_spans(thread_id=thread_id, tenant_id=tenant_id)
+            for s in runtime.tracer.get_spans(thread_id=thread_id, tenant_id=ctx.tenant_id)
         ]
         summary = runtime.tracer.get_trace_summary(
             thread_id=thread_id,
-            tenant_id=tenant_id,
+            tenant_id=ctx.tenant_id,
         ).model_dump()
         return {"thread_id": thread_id, "summary": summary, "spans": spans}
 
     @app.get("/api/tenants/{tenant_id}/contracts")
     def get_tenant_contracts(
         tenant_id: str,
-        query: Optional[str] = Query(default=None),
+        query: Optional[str] = Query(default=None, max_length=300),
         active_only: bool = Query(default=True),
-        user_name: str = Query(default="Kullanıcı"),
-        role: RoleType = Query(default="viewer"),
+        authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """
         Seçilen şirketin sözleşmelerini listeler ve opsiyonel 'query' parametresiyle
@@ -589,7 +743,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
 
         try:
-            ctx = TenantContext(tenant_id=tenant_id, user_name=user_name, role=role)
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
                 action="view",
@@ -666,8 +820,7 @@ def create_app(
         tenant_id: str,
         contract_id: str,
         download: bool = Query(default=False),
-        user_name: str = Query(default="Kullanıcı"),
-        role: RoleType = Query(default="viewer"),
+        authorization: Optional[str] = Header(default=None),
     ):
         """
         Seçilen sözleşmenin tüm maddelerini ve ham Markdown metnini döndürür.
@@ -677,7 +830,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
 
         try:
-            ctx = TenantContext(tenant_id=tenant_id, user_name=user_name, role=role)
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
                 action="view",
@@ -745,9 +898,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
 
         try:
-            ctx = runtime.resolve_context(
-                authorization, tenant_id, payload.user_name, payload.role
-            )
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
                 action="start_workflow",
@@ -776,8 +927,7 @@ def create_app(
     def get_purchase_order_document(
         tenant_id: str,
         order_id: str,
-        user_name: str = Query(default="Kullanıcı"),
-        role: RoleType = Query(default="viewer"),
+        authorization: Optional[str] = Header(default=None),
     ):
         """
         Kurumsal Satın Alma Emri (Purchase Order - PO) belgesini yazdırılabilir /
@@ -787,7 +937,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
 
         try:
-            ctx = TenantContext(tenant_id=tenant_id, user_name=user_name, role=role)
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
                 action="view",
@@ -805,11 +955,22 @@ def create_app(
         product_name = product.name if product is not None else order.product_id
         tenant_name = TENANT_CATALOG[tenant_id]["name"]
 
+        esc_order_id = html.escape(order.order_id)
+        esc_tenant_name = html.escape(tenant_name)
+        esc_tenant_id = html.escape(order.tenant_id)
+        esc_supplier_id = html.escape(order.supplier_id)
+        esc_product_id = html.escape(order.product_id)
+        esc_product_name = html.escape(product_name)
+        esc_currency = html.escape(order.currency)
+        esc_delivery = html.escape(order.estimated_delivery_date)
+        esc_created = html.escape(order.created_at[:10])
+        esc_status = html.escape(order.status.upper())
+
         html_doc = f"""<!DOCTYPE html>
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
-  <title>Resmi Satın Alma Emri — {order.order_id}</title>
+  <title>Resmi Satın Alma Emri — {esc_order_id}</title>
   <style>
     body {{ font-family: "Segoe UI", Arial, sans-serif; color: #0f172a; margin: 36px; }}
     .po-header {{ display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 24px; }}
@@ -828,31 +989,31 @@ def create_app(
 </head>
 <body>
   <div class="print-bar">
-    <button onclick="window.print()" style="padding:8px 16px; background:#0284c7; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:600;">
+    <button id="printPoBtn" type="button" style="padding:8px 16px; background:#0284c7; color:#fff; border:none; border-radius:6px; cursor:pointer; font-weight:600;">
       PDF Olarak Kaydet / Yazdır
     </button>
   </div>
   <div class="po-header">
     <div>
       <h1 class="po-title">RESMİ SATIN ALMA EMRİ (PURCHASE ORDER)</h1>
-      <div>{tenant_name}</div>
+      <div>{esc_tenant_name}</div>
     </div>
     <div class="po-meta">
-      <div><strong>Sipariş No:</strong> {order.order_id}</div>
-      <div><strong>Tarih:</strong> {order.created_at[:10]}</div>
-      <div><strong>Durum:</strong> {order.status.upper()}</div>
+      <div><strong>Sipariş No:</strong> {esc_order_id}</div>
+      <div><strong>Tarih:</strong> {esc_created}</div>
+      <div><strong>Durum:</strong> {esc_status}</div>
     </div>
   </div>
   <div class="box-grid">
     <div class="box">
       <h3>Alıcı Şirket (Tenant)</h3>
-      <div><strong>{tenant_name}</strong></div>
-      <div>Tenant ID: {order.tenant_id}</div>
+      <div><strong>{esc_tenant_name}</strong></div>
+      <div>Tenant ID: {esc_tenant_id}</div>
     </div>
     <div class="box">
       <h3>Tedarikçi Firma</h3>
-      <div><strong>Tedarikçi Kodu: {order.supplier_id}</strong></div>
-      <div>Tahmini Teslimat: {order.estimated_delivery_date}</div>
+      <div><strong>Tedarikçi Kodu: {esc_supplier_id}</strong></div>
+      <div>Tahmini Teslimat: {esc_delivery}</div>
     </div>
   </div>
   <table>
@@ -866,24 +1027,61 @@ def create_app(
     </thead>
     <tbody>
       <tr>
-        <td>{order.product_id}</td>
-        <td>{product_name}</td>
+        <td>{esc_product_id}</td>
+        <td>{esc_product_name}</td>
         <td>{order.quantity} adet</td>
-        <td><strong>{order.grand_total} {order.currency}</strong></td>
+        <td><strong>{order.grand_total} {esc_currency}</strong></td>
       </tr>
     </tbody>
   </table>
-  <div class="total-box">GENEL TOPLAM: {order.grand_total} {order.currency}</div>
+  <div class="total-box">GENEL TOPLAM: {order.grand_total} {esc_currency}</div>
   <p style="font-size:12px; color:#64748b;">
     Bu belge ProcureAI Multi-Tenant SaaS platformu tarafından Human-in-the-Loop (HITL) yetkili onayı sonrası otomatik oluşturulmuştur.
   </p>
+  <script src="/static/print.js"></script>
 </body>
 </html>"""
         return HTMLResponse(content=html_doc)
 
+    @app.post("/api/tenants/{tenant_id}/orders/{order_id}/receive")
+    def receive_order_endpoint(
+        tenant_id: str,
+        order_id: str,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """Açık bir siparişi teslim alındı ('delivered') olarak kapatır ve stoğu artırır."""
+        if tenant_id not in TENANT_CATALOG:
+            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+
+        try:
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
+            authorize_tenant_action(
+                context=ctx,
+                action="start_workflow",
+                resource_tenant_id=tenant_id,
+                resource_label="mal kabul işlemi",
+            )
+            updated_order = runtime.repo.receive_purchase_order(
+                tenant_id=tenant_id,
+                order_id=order_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if updated_order is None:
+            raise HTTPException(status_code=404, detail=f"Sipariş bulunamadı: '{order_id}'")
+
+        return updated_order.model_dump()
+
     @app.post("/api/eval/run")
-    def run_eval_endpoint() -> dict:
-        """Jüri sunumu için 8 altın senaryolu Eval karnesini canlı çalıştırıp döndürür."""
+    def run_eval_endpoint(authorization: Optional[str] = Header(default=None)) -> dict:
+        """Geçerli oturumla Eval karnesini canlı çalıştırıp döndürür."""
+        try:
+            runtime.resolve_context(authorization)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         report = run_evaluation_suite(contracts_dir=runtime.settings.contracts_dir)
         return {
             "report": report.model_dump(),
@@ -891,8 +1089,22 @@ def create_app(
         }
 
     @app.post("/api/demo/reset")
-    def reset_demo_endpoint() -> dict:
-        """Jüri sunumu için veritabanını ve oturumları başlangıç durumuna sıfırlar."""
+    def reset_demo_endpoint(authorization: Optional[str] = Header(default=None)) -> dict:
+        """Yalnızca DEMO_MODE=true iken ve 'admin' rolüyle veritabanını başa sarar."""
+        if not runtime.demo_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Demo modu kapalıyken veritabanı sıfırlanamaz.",
+            )
+        try:
+            ctx = runtime.resolve_context(authorization)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if ctx.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="RBAC Yetki İhlali: Yalnızca 'admin' rolü demoyu sıfırlayabilir.",
+            )
         runtime.reset_demo()
         return {"status": "reset_ok", "message": "Demo veritabanı ve oturumlar sıfırlandı."}
 

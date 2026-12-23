@@ -369,6 +369,79 @@ def run_evaluation_suite(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 5b) EVAL-HTTP-SEC-01: Gerçek FastAPI HTTP güvenlik senaryoları
+    # ------------------------------------------------------------------
+    t0 = time.perf_counter()
+    from fastapi.testclient import TestClient
+    from src.api.app import create_app
+
+    http_app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    http_client = TestClient(http_app)
+    http_checks = 0
+    http_passed = 0
+
+    # 1) Tokensız korumalı uç nokta 401 dönmeli
+    http_checks += 1
+    if http_client.get("/api/tenants/tenant_alpha/dashboard").status_code == 401:
+        http_passed += 1
+
+    # 2) DEMO_MODE=false iken quick_login ve demo reset 403 dönmeli
+    http_checks += 1
+    if http_client.post("/api/auth/login", json={"username": "alpha_admin", "quick_login": True}).status_code == 403:
+        http_passed += 1
+
+    # 3) Geçerli alpha_operator token'ı ile Beta dashboard'una erişim 403 dönmeli
+    login_r = http_client.post("/api/auth/login", json={"username": "alpha_operator", "password": "1234"})
+    alpha_tok = login_r.json()["token"] if login_r.status_code == 200 else ""
+    http_checks += 1
+    if alpha_tok and http_client.get(
+        "/api/tenants/tenant_beta/dashboard",
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+    ).status_code == 403:
+        http_passed += 1
+
+    # 4) Geçerli alpha_approver kendi başlattığı süreci demo_mode=false iken onaylayamamalı (SoD 403)
+    app_login_r = http_client.post("/api/auth/login", json={"username": "alpha_approver", "password": "1234"})
+    app_tok = app_login_r.json()["token"] if app_login_r.status_code == 200 else ""
+    http_checks += 1
+    if app_tok:
+        st_r = http_client.post(
+            "/api/workflows/start",
+            headers={"Authorization": f"Bearer {app_tok}"},
+            json={"product_id": "PRD-001"},
+        )
+        if st_r.status_code == 200:
+            dec_r = http_client.post(
+                f"/api/workflows/{st_r.json()['thread_id']}/decision",
+                headers={"Authorization": f"Bearer {app_tok}"},
+                json={"decision": "approved"},
+            )
+            if dec_r.status_code == 403:
+                http_passed += 1
+
+    # 5) Aşırı büyük stok miktarı 500 değil 422 dönmeli
+    http_checks += 1
+    if alpha_tok and http_client.post(
+        "/api/tenants/tenant_alpha/products/PRD-001/consume",
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+        json={"quantity": 999_999_999_999},
+    ).status_code == 422:
+        http_passed += 1
+
+    http_sec_score = http_passed / http_checks
+    cases.append(
+        EvalCaseResult(
+            case_id="EVAL-HTTP-SEC-01",
+            category="security",
+            name="HTTP API Güvenlik Matrisi (401, DEMO_MODE, Cross-Tenant, SoD, 422)",
+            passed=http_passed == http_checks,
+            score=round(http_sec_score, 3),
+            duration_ms=_elapsed_ms(t0),
+            details=f"{http_passed}/{http_checks} HTTP güvenlik kontrolü geçti.",
+        )
+    )
+
     # EVAL-WF-01: Mutlu yol + Tracer span doğrulaması
     wf1_summary = tracer.get_trace_summary(thread_id=wf_thread)
     wf1_ok = (
@@ -397,13 +470,35 @@ def run_evaluation_suite(
 
     # ------------------------------------------------------------------
     # 6) EVAL-WF-02: Yetkili reddi (veritabanına yazım olmamalı)
+    # Not: EVAL-WF-01 PRD-001 için açık sipariş oluşturduğundan, red testini
+    # ayrı bir ürün (PRD-EVAL-REJ) üzerinde çalıştırıyoruz.
     # ------------------------------------------------------------------
     t0 = time.perf_counter()
+    conn = repo._connect()
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO products (
+                tenant_id, product_id, name, sku, current_stock,
+                reorder_point, target_stock, unit, unit_budget_limit
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("tenant_alpha", "PRD-EVAL-REJ", "Eval Red Test Ürünü", "SKU-EVAL-REJ", 5, 20, 100, "adet", 200.0),
+        )
+        conn.execute(
+            """
+            INSERT INTO supplier_quotes (
+                tenant_id, supplier_id, product_id, unit_price,
+                currency, lead_time_days, moq, valid_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("tenant_alpha", "SUP-A1", "PRD-EVAL-REJ", 120.0, "TRY", 5, 20, "2027-01-01"),
+        )
     before_orders = len(repo.list_purchase_orders("tenant_alpha"))
     rej_thread, _ = start_procurement_workflow(
         graph=graph,
         tenant_id="tenant_alpha",
-        product_id="PRD-001",
+        product_id="PRD-EVAL-REJ",
         context=alpha_operator,
     )
     rej_final = resume_procurement_approval(
@@ -511,6 +606,7 @@ def run_evaluation_suite(
     total_cases = len(cases)
     passed_cases = sum(1 for c in cases if c.passed)
     rag_cases = [c for c in cases if c.category == "rag"]
+    sec_cases = [c for c in cases if c.category == "security"]
     wf_cases = [c for c in cases if c.category == "workflow"]
 
     report = EvalReport(
@@ -522,7 +618,7 @@ def run_evaluation_suite(
         expired_contract_leak_rate=expired_leak_rate,
         citation_hallucination_rate=hallucination_rate,
         financial_math_accuracy=round(fin_ok * 100.0, 2),
-        multi_tenant_isolation_score=round(sec_score * 100.0, 2),
+        multi_tenant_isolation_score=round(sum(c.score for c in sec_cases) / len(sec_cases) * 100.0, 2),
         workflow_success_rate=round(sum(c.score for c in wf_cases) / len(wf_cases) * 100.0, 2),
         avg_workflow_duration_ms=round(sum(c.duration_ms for c in wf_cases) / len(wf_cases), 3),
         cases=cases,

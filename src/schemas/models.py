@@ -60,7 +60,7 @@ class InventoryAnalysis(BaseModel):
         ge=0.0,
         description="Mevcut hızla stoğun tamamen tükeneceği tahmini gün sayısı",
     )
-    recommended_quantity: int = Field(..., gt=0, description="Önerilen sipariş miktarı (0 olamaz)")
+    recommended_quantity: int = Field(..., ge=0, description="Önerilen sipariş miktarı (açık siparişler yeterliyse 0 olabilir)")
     urgency: Literal["low", "medium", "high", "critical"] = Field(
         ...,
         description="Aciliyet seviyesi (sadece bu 4 değerden biri olabilir)",

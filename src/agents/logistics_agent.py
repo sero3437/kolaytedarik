@@ -102,6 +102,7 @@ def run_logistics_agent(
             "grand_total": recommendation.cost_breakdown.grand_total,
             "lead_time_days": recommendation.expected_delivery_days,
             "currency": recommendation.cost_breakdown.currency,
+            "thread_id": state.get("thread_id"),
         }
     )
     # "**order_dict" sözlükteki tüm anahtarları Pydantic LogisticsOrder alanlarına eşler ve doğrular

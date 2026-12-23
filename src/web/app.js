@@ -32,6 +32,7 @@ const ROLE_DEFAULT_NAMES = {
 const state = {
   route: ROUTES[window.location.pathname] ? window.location.pathname : "/",
   token: localStorage.getItem("procureai_token") || null,
+  demoMode: false,
   baseRole: null,
   baseTenantId: null,
   tenantId: "tenant_alpha",
@@ -40,6 +41,8 @@ const state = {
   useLiveLlm: false,
   geminiConfigured: false,
   activeThreadId: null,
+  activeContractId: null,
+  activeContractFile: null,
   sessions: [],
   evalLoaded: false,
 };
@@ -62,7 +65,9 @@ const els = {
   loginForm: document.getElementById("loginForm"),
   loginUsername: document.getElementById("loginUsername"),
   loginPassword: document.getElementById("loginPassword"),
+  loginPasswordLabel: document.getElementById("loginPasswordLabel"),
   loginError: document.getElementById("loginError"),
+  demoAccountsPanel: document.getElementById("demoAccountsPanel"),
   demoAccountsGrid: document.getElementById("demoAccountsGrid"),
   liveLlmToggle: document.getElementById("liveLlmToggle"),
   liveLlmLabel: document.getElementById("liveLlmLabel"),
@@ -104,7 +109,21 @@ const els = {
   modalContractMeta: document.getElementById("modalContractMeta"),
   modalDownloadBtn: document.getElementById("modalDownloadBtn"),
   modalContractBody: document.getElementById("modalContractBody"),
+  poModal: document.getElementById("poModal"),
+  poModalBackdrop: document.getElementById("poModalBackdrop"),
+  poModalCloseBtn: document.getElementById("poModalCloseBtn"),
+  poModalTitle: document.getElementById("poModalTitle"),
+  poDocFrame: document.getElementById("poDocFrame"),
 };
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 function showAlert(message, type = "error") {
   els.alertBanner.textContent = message;
@@ -130,6 +149,7 @@ function statusBadgeHtml(status) {
     rejected: ["Reddedildi", "badge-danger"],
     failed: ["Durduruldu", "badge-danger"],
     created: ["Sipariş Açıldı", "badge-success"],
+    delivered: ["Teslim Alındı", "badge-info"],
     active: ["Aktif", "badge-success"],
     expired: ["Süresi Dolmuş", "badge-danger"],
     selected: ["✓ Ajan Önerisi", "badge-success"],
@@ -137,7 +157,7 @@ function statusBadgeHtml(status) {
     over_budget: ["Bütçe Aşımı", "badge-danger"],
     filtered_out: ["Elendi", "badge-danger"],
   };
-  const [label, cls] = map[status] || [status, "badge-neutral"];
+  const [label, cls] = map[status] || [escapeHtml(status), "badge-neutral"];
   return `<span class="badge ${cls}">${label}</span>`;
 }
 
@@ -146,11 +166,12 @@ function updateSidebarIdentity() {
   els.sidebarTenant.textContent = state.tenantId;
   els.sidebarRole.textContent = state.role;
 
-  const isAdminBase = state.baseRole === "admin";
-  els.adminControls.classList.toggle("hidden", !isAdminBase);
-  els.lockedUserBadge.classList.toggle("hidden", isAdminBase);
+  const canDemoSwitch = state.demoMode && state.baseRole === "admin";
+  els.adminControls.classList.toggle("hidden", !canDemoSwitch);
+  els.lockedUserBadge.classList.toggle("hidden", canDemoSwitch);
+  els.resetDemoBtn.classList.toggle("hidden", !canDemoSwitch);
 
-  if (isAdminBase) {
+  if (canDemoSwitch) {
     els.tenantSelect.value = state.tenantId;
     els.roleSelect.value = state.role;
     const isImpersonating = state.role !== "admin" || state.tenantId !== state.baseTenantId;
@@ -202,14 +223,29 @@ function clearAuthSession() {
   els.loginOverlay.classList.remove("hidden");
 }
 
+async function initHealthAndDemoMode() {
+  try {
+    const health = await apiRequest("/api/health");
+    state.demoMode = Boolean(health.demo_mode);
+  } catch (_) {
+    state.demoMode = false;
+  }
+  els.demoAccountsPanel.classList.toggle("hidden", !state.demoMode);
+  els.loginPasswordLabel.textContent = state.demoMode ? "Şifre (Demo: 1234)" : "Şifre";
+  if (state.demoMode) {
+    await loadDemoAccounts().catch(() => {});
+  }
+  updateSidebarIdentity();
+}
+
 async function loadDemoAccounts() {
   const data = await apiRequest("/api/auth/accounts");
   els.demoAccountsGrid.innerHTML = data.accounts
     .map(
       (acc) => `
-      <button class="demo-account-btn" type="button" data-user="${acc.username}">
-        <strong>${acc.user_name}</strong>
-        <span>${acc.tenant_id}</span> • ${statusBadgeHtml(acc.role === "admin" ? "completed" : acc.role === "approver" ? "awaiting_approval" : "active").replace(/>[^<]+</, `>${acc.role}<`)}
+      <button class="demo-account-btn" type="button" data-user="${escapeHtml(acc.username)}">
+        <strong>${escapeHtml(acc.user_name)}</strong>
+        <span>${escapeHtml(acc.tenant_id)}</span> • ${statusBadgeHtml(acc.role === "admin" ? "completed" : acc.role === "approver" ? "awaiting_approval" : "active").replace(/>[^<]+</, `>${escapeHtml(acc.role)}<`)}
       </button>
     `
     )
@@ -287,12 +323,9 @@ function navigateTo(route, push = true) {
 }
 
 async function loadDashboard() {
+  if (!state.token) return;
   updateSidebarIdentity();
-  const params = new URLSearchParams({
-    user_name: state.userName,
-    role: state.role,
-  });
-  const data = await apiRequest(`/api/tenants/${state.tenantId}/dashboard?${params.toString()}`);
+  const data = await apiRequest(`/api/tenants/${state.tenantId}/dashboard`);
 
   state.geminiConfigured = Boolean(data.gemini_configured);
   els.liveLlmToggle.disabled = !state.geminiConfigured;
@@ -334,19 +367,19 @@ function renderProducts(products) {
       const stockBadge = p.is_critical
         ? `<span class="badge badge-danger">${p.current_stock} / ${p.reorder_point} KRİTİK</span>`
         : `<span class="badge badge-success">${p.current_stock} / ${p.reorder_point} Sağlıklı</span>`;
-      const budgetText = p.unit_budget_limit ? `${p.unit_budget_limit} TRY` : "Limitsiz";
+      const budgetText = p.unit_budget_limit ? `${escapeHtml(p.unit_budget_limit)} TRY` : "Limitsiz";
       return `
         <tr>
-          <td><strong>${p.product_id}</strong> — ${p.name}<br/><span class="muted">${p.sku}</span></td>
+          <td><strong>${escapeHtml(p.product_id)}</strong> — ${escapeHtml(p.name)}<br/><span class="muted">${escapeHtml(p.sku)}</span></td>
           <td>${stockBadge}</td>
-          <td>${p.target_stock} ${p.unit}</td>
+          <td>${escapeHtml(p.target_stock)} ${escapeHtml(p.unit)}</td>
           <td>${budgetText}</td>
           <td>
             <div class="action-row">
-              <button class="btn btn-primary btn-sm start-btn" data-product="${p.product_id}">
+              <button class="btn btn-primary btn-sm start-btn" data-product="${escapeHtml(p.product_id)}">
                 Ajanları Başlat
               </button>
-              <button class="btn btn-secondary btn-sm consume-btn" data-product="${p.product_id}" title="Canlı stok tüketim simülasyonu (-50 adet)">
+              <button class="btn btn-secondary btn-sm consume-btn" data-product="${escapeHtml(p.product_id)}" title="Canlı stok tüketim simülasyonu (-50 adet)">
                 -50 Tüket
               </button>
             </div>
@@ -378,29 +411,39 @@ function renderOrders(orders) {
   }
   els.ordersBody.innerHTML = orders
     .map(
-      (o) => {
-        const docParams = new URLSearchParams({ user_name: state.userName, role: state.role });
-        const docUrl = `/api/tenants/${state.tenantId}/orders/${o.order_id}/document?${docParams.toString()}`;
-        return `
+      (o) => `
       <tr>
-        <td><strong>${o.order_id}</strong></td>
-        <td>${o.product_id}</td>
-        <td>${o.supplier_id}</td>
-        <td>${o.quantity} adet</td>
-        <td><strong>${o.grand_total} ${o.currency}</strong></td>
-        <td>${o.estimated_delivery_date}</td>
-        <td class="muted">${String(o.created_at).slice(0, 19).replace("T", " ")}</td>
+        <td><strong>${escapeHtml(o.order_id)}</strong></td>
+        <td>${escapeHtml(o.product_id)}</td>
+        <td>${escapeHtml(o.supplier_id)}</td>
+        <td>${escapeHtml(o.quantity)} adet</td>
+        <td><strong>${escapeHtml(o.grand_total)} ${escapeHtml(o.currency)}</strong></td>
+        <td>${escapeHtml(o.estimated_delivery_date)}</td>
+        <td class="muted">${escapeHtml(String(o.created_at).slice(0, 19).replace("T", " "))}</td>
         <td>${statusBadgeHtml(o.status)}</td>
         <td>
-          <a class="btn btn-secondary btn-sm" href="${docUrl}" target="_blank" rel="noopener">
-            PO PDF / Belge
-          </a>
+          <div class="action-row">
+            <button class="btn btn-secondary btn-sm po-doc-btn" type="button" data-order="${escapeHtml(o.order_id)}">
+              PO PDF / Belge
+            </button>
+            ${
+              o.status !== "delivered" && o.status !== "cancelled"
+                ? `<button class="btn btn-success btn-sm receive-order-btn" type="button" data-order="${escapeHtml(o.order_id)}">Teslim Al</button>`
+                : ""
+            }
+          </div>
         </td>
       </tr>
-    `;
-      }
+    `
     )
     .join("");
+
+  document.querySelectorAll(".po-doc-btn").forEach((btn) => {
+    btn.addEventListener("click", () => openOrderDocument(btn.dataset.order));
+  });
+  document.querySelectorAll(".receive-order-btn").forEach((btn) => {
+    btn.addEventListener("click", () => receiveOrder(btn.dataset.order));
+  });
 }
 
 function renderSessionPills() {
@@ -412,8 +455,8 @@ function renderSessionPills() {
     .map(
       (s) => `
       <button class="session-pill ${s.thread_id === state.activeThreadId ? "active" : ""}"
-              data-thread="${s.thread_id}">
-        ${s.product_id} • ${s.status}
+              data-thread="${escapeHtml(s.thread_id)}">
+        ${escapeHtml(s.product_id)} • ${escapeHtml(s.status)}
       </button>
     `
     )
@@ -452,18 +495,17 @@ function renderActiveSession() {
   const rec = session.recommendation;
   if (!rec) {
     els.hitlContainer.className = "empty-state";
-    els.hitlContainer.innerHTML = `<strong>Durum:</strong> ${session.status}<br/>${
-      (session.errors || []).join("<br/>") || "Öneri üretilemedi."
-    }`;
+    const errHtml = (session.errors || []).map((e) => escapeHtml(e)).join("<br/>") || "Öneri üretilemedi.";
+    els.hitlContainer.innerHTML = `<strong>Durum:</strong> ${escapeHtml(session.status)}<br/>${errHtml}`;
   } else {
     const cost = rec.cost_breakdown;
     const citationsHtml = (rec.applied_contract_citations || []).length
       ? rec.applied_contract_citations
-          .map((c) => `<span class="citation-chip">${c}</span>`)
+          .map((c) => `<span class="citation-chip">${escapeHtml(c)}</span>`)
           .join("")
       : `<span class="muted">Sözleşme indirimi yok</span>`;
     const risksHtml = (rec.risk_notes || []).length
-      ? `<div style="margin-top:8px; color: var(--warning); font-size:12px;">⚠ ${rec.risk_notes.join(" ")}</div>`
+      ? `<div style="margin-top:8px; color: var(--warning); font-size:12px;">⚠ ${rec.risk_notes.map((r) => escapeHtml(r)).join(" ")}</div>`
       : "";
 
     const actionHtml =
@@ -478,9 +520,9 @@ function renderActiveSession() {
         </div>
       `
         : `<div class="muted" style="margin-top:10px; font-size:13px;">
-             Karar: <strong>${session.approval?.status || session.status}</strong>
-             ${session.approval?.approver_name ? `(${session.approval.approver_name})` : ""}
-             ${session.logistics_order ? ` • Sipariş: <strong>${session.logistics_order.order_id}</strong>` : ""}
+             Karar: <strong>${escapeHtml(session.approval?.status || session.status)}</strong>
+             ${session.approval?.approver_name ? `(${escapeHtml(session.approval.approver_name)})` : ""}
+             ${session.logistics_order ? ` • Sipariş: <strong>${escapeHtml(session.logistics_order.order_id)}</strong>` : ""}
            </div>`;
 
     const comparedList = rec.compared_suppliers || [];
@@ -504,11 +546,11 @@ function renderActiveSession() {
                 .map(
                   (c) => `
                   <tr>
-                    <td><strong>${c.supplier_name}</strong><br/><span class="muted">${c.supplier_id}</span></td>
-                    <td>${c.grand_total !== null && c.grand_total !== undefined ? `<strong>${c.grand_total} ${cost.currency}</strong>` : '<span class="muted">—</span>'}</td>
-                    <td>${c.lead_time_days} gün • ${c.reliability_score}/5</td>
+                    <td><strong>${escapeHtml(c.supplier_name)}</strong><br/><span class="muted">${escapeHtml(c.supplier_id)}</span></td>
+                    <td>${c.grand_total !== null && c.grand_total !== undefined ? `<strong>${escapeHtml(c.grand_total)} ${escapeHtml(cost.currency)}</strong>` : '<span class="muted">—</span>'}</td>
+                    <td>${escapeHtml(c.lead_time_days)} gün • ${escapeHtml(c.reliability_score)}/5</td>
                     <td>${statusBadgeHtml(c.status)}</td>
-                    <td class="muted">${c.reason}</td>
+                    <td class="muted">${escapeHtml(c.reason)}</td>
                   </tr>
                 `
                 )
@@ -525,18 +567,18 @@ function renderActiveSession() {
       <div class="hitl-grid">
         <div class="hitl-box">
           <h4>Tedarikçi &amp; Gerekçe</h4>
-          <div><strong>${rec.selected_supplier_name}</strong> (${rec.selected_supplier_id})</div>
-          <div class="muted" style="font-size:12px; margin:4px 0;">Miktar: ${rec.quantity} adet • Teslim: ${rec.expected_delivery_days} gün</div>
-          <p style="font-size:13px; margin:6px 0 0;">${rec.justification}</p>
+          <div><strong>${escapeHtml(rec.selected_supplier_name)}</strong> (${escapeHtml(rec.selected_supplier_id)})</div>
+          <div class="muted" style="font-size:12px; margin:4px 0;">Miktar: ${escapeHtml(rec.quantity)} adet • Teslim: ${escapeHtml(rec.expected_delivery_days)} gün</div>
+          <p style="font-size:13px; margin:6px 0 0;">${escapeHtml(rec.justification)}</p>
           ${risksHtml}
         </div>
         <div class="hitl-box">
           <h4>Maliyet Dökümü (Python Aracı)</h4>
-          <div class="cost-line"><span>Ara Toplam</span><span>${cost.subtotal} ${cost.currency}</span></div>
-          <div class="cost-line"><span>Sözleşme İndirimi (%${cost.discount_rate})</span><span>-${cost.discount_amount} ${cost.currency}</span></div>
-          <div class="cost-line"><span>Net Tutar</span><span>${cost.net_total} ${cost.currency}</span></div>
-          <div class="cost-line"><span>KDV (%${cost.tax_rate})</span><span>${cost.tax_amount} ${cost.currency}</span></div>
-          <div class="cost-line cost-total"><span>GENEL TOPLAM</span><span>${cost.grand_total} ${cost.currency}</span></div>
+          <div class="cost-line"><span>Ara Toplam</span><span>${escapeHtml(cost.subtotal)} ${escapeHtml(cost.currency)}</span></div>
+          <div class="cost-line"><span>Sözleşme İndirimi (%${escapeHtml(cost.discount_rate)})</span><span>-${escapeHtml(cost.discount_amount)} ${escapeHtml(cost.currency)}</span></div>
+          <div class="cost-line"><span>Net Tutar</span><span>${escapeHtml(cost.net_total)} ${escapeHtml(cost.currency)}</span></div>
+          <div class="cost-line"><span>KDV (%${escapeHtml(cost.tax_rate)})</span><span>${escapeHtml(cost.tax_amount)} ${escapeHtml(cost.currency)}</span></div>
+          <div class="cost-line cost-total"><span>GENEL TOPLAM</span><span>${escapeHtml(cost.grand_total)} ${escapeHtml(cost.currency)}</span></div>
         </div>
       </div>
       <div class="hitl-box">
@@ -570,8 +612,8 @@ function renderActiveSession() {
         return `
           <div class="span-row">
             <div class="span-top">
-              <strong>${s.node_name}</strong>
-              <span>${s.duration_ms} ms • ${statusBadgeHtml(badgeType)}</span>
+              <strong>${escapeHtml(s.node_name)}</strong>
+              <span>${escapeHtml(s.duration_ms)} ms • ${statusBadgeHtml(badgeType)}</span>
             </div>
             <div class="span-bar-track">
               <div class="span-bar-fill ${s.status === "interrupted" ? "interrupted" : ""}" style="width:${pct}%"></div>
@@ -583,13 +625,12 @@ function renderActiveSession() {
   }
 
   const logs = session.audit_log || [];
-  els.auditList.innerHTML = logs.map((entry) => `<li>${entry}</li>`).join("");
+  els.auditList.innerHTML = logs.map((entry) => `<li>${escapeHtml(entry)}</li>`).join("");
 }
 
 async function loadContracts() {
+  if (!state.token) return;
   const params = new URLSearchParams({
-    user_name: state.userName,
-    role: state.role,
     active_only: String(els.ragActiveOnly.checked),
   });
   const q = els.ragQueryInput.value.trim();
@@ -601,17 +642,17 @@ async function loadContracts() {
   els.contractsGrid.innerHTML = data.contracts
     .map(
       (c) => `
-      <div class="contract-card" data-contract-id="${c.contract_id}">
+      <div class="contract-card" data-contract-id="${escapeHtml(c.contract_id)}">
         <div class="contract-card-head">
           <div>
-            <strong>${c.contract_id}</strong>
-            <div class="muted" style="font-size:12px;">${c.supplier_name} (${c.supplier_id}) • ${c.source_file}</div>
+            <strong>${escapeHtml(c.contract_id)}</strong>
+            <div class="muted" style="font-size:12px;">${escapeHtml(c.supplier_name)} (${escapeHtml(c.supplier_id)}) • ${escapeHtml(c.source_file)}</div>
           </div>
           ${statusBadgeHtml(c.status)}
         </div>
-        <div class="muted" style="font-size:12px;">Sözleşme Yılı: ${c.effective_year} • ${c.clause_count} madde</div>
+        <div class="muted" style="font-size:12px;">Sözleşme Yılı: ${escapeHtml(c.effective_year)} • ${escapeHtml(c.clause_count)} madde</div>
         <ul class="contract-clauses">
-          ${c.clauses.map((cl) => `<li><strong>${cl.clause_number}:</strong> ${cl.title}</li>`).join("")}
+          ${c.clauses.map((cl) => `<li><strong>${escapeHtml(cl.clause_number)}:</strong> ${escapeHtml(cl.title)}</li>`).join("")}
         </ul>
         <div class="contract-hint">Tüm maddeleri ve tam metni oku →</div>
       </div>
@@ -634,12 +675,12 @@ async function loadContracts() {
         <div class="rag-hit">
           <div class="rag-hit-head">
             <div>
-              <strong>${r.clause_number} — ${r.title}</strong>
-              <span class="citation-chip">${r.citation}</span>
+              <strong>${escapeHtml(r.clause_number)} — ${escapeHtml(r.title)}</strong>
+              <span class="citation-chip">${escapeHtml(r.citation)}</span>
             </div>
-            <div>${statusBadgeHtml(r.status)} <span class="badge badge-purple">RRF: ${r.rrf_score}</span></div>
+            <div>${statusBadgeHtml(r.status)} <span class="badge badge-purple">RRF: ${escapeHtml(r.rrf_score)}</span></div>
           </div>
-          <p>${r.excerpt}...</p>
+          <p>${escapeHtml(r.excerpt)}...</p>
         </div>
       `
       )
@@ -671,12 +712,12 @@ async function runEvalSuiteUi() {
       .map(
         (c) => `
         <tr>
-          <td><strong>${c.case_id}</strong></td>
-          <td><span class="badge badge-info">${c.category}</span></td>
-          <td>${c.name}</td>
+          <td><strong>${escapeHtml(c.case_id)}</strong></td>
+          <td><span class="badge badge-info">${escapeHtml(c.category)}</span></td>
+          <td>${escapeHtml(c.name)}</td>
           <td>${c.passed ? '<span class="badge badge-success">PASS</span>' : '<span class="badge badge-danger">FAIL</span>'}</td>
-          <td>${c.duration_ms} ms</td>
-          <td class="muted">${c.details}</td>
+          <td>${escapeHtml(c.duration_ms)} ms</td>
+          <td class="muted">${escapeHtml(c.details)}</td>
         </tr>
       `
       )
@@ -687,7 +728,7 @@ async function runEvalSuiteUi() {
       .map(
         ([role, perms]) => `
         <tr>
-          <td><strong>${role}</strong></td>
+          <td><strong>${escapeHtml(role)}</strong></td>
           ${actions
             .map((a) =>
               perms.includes(a)
@@ -710,11 +751,7 @@ async function consumeStock(productId, quantity) {
   try {
     const updated = await apiRequest(`/api/tenants/${state.tenantId}/products/${productId}/consume`, {
       method: "POST",
-      body: JSON.stringify({
-        user_name: state.userName,
-        role: state.role,
-        quantity,
-      }),
+      body: JSON.stringify({ quantity }),
     });
     showAlert(
       `${productId} stoğu ${quantity} adet düşürüldü (Yeni stok: ${updated.current_stock} adet${
@@ -731,32 +768,23 @@ async function consumeStock(productId, quantity) {
 async function openContractModal(contractId) {
   clearAlert();
   try {
-    const params = new URLSearchParams({
-      user_name: state.userName,
-      role: state.role,
-    });
     const data = await apiRequest(
-      `/api/tenants/${state.tenantId}/contracts/${contractId}?${params.toString()}`
+      `/api/tenants/${state.tenantId}/contracts/${contractId}`
     );
+    state.activeContractId = contractId;
+    state.activeContractFile = data.source_file;
     els.modalContractTitle.textContent = `${data.contract_id} — ${data.supplier_name}`;
     els.modalContractMeta.textContent = `Dosya: ${data.source_file} • Yıl: ${data.effective_year} • Durum: ${data.status.toUpperCase()}`;
-
-    const dlParams = new URLSearchParams({
-      download: "true",
-      user_name: state.userName,
-      role: state.role,
-    });
-    els.modalDownloadBtn.href = `/api/tenants/${state.tenantId}/contracts/${contractId}?${dlParams.toString()}`;
 
     els.modalContractBody.innerHTML = data.clauses
       .map(
         (cl) => `
         <div class="modal-clause">
           <div class="modal-clause-head">
-            <strong>${cl.clause_number}: ${cl.title}</strong>
-            <span class="citation-chip">${cl.citation}</span>
+            <strong>${escapeHtml(cl.clause_number)}: ${escapeHtml(cl.title)}</strong>
+            <span class="citation-chip">${escapeHtml(cl.citation)}</span>
           </div>
-          <p>${cl.text}</p>
+          <p>${escapeHtml(cl.text)}</p>
         </div>
       `
       )
@@ -771,16 +799,82 @@ function closeContractModal() {
   els.contractModal.classList.add("hidden");
 }
 
+async function fetchAuthenticatedBlobUrl(url) {
+  const res = await fetch(url, {
+    headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.detail || `HTTP ${res.status} hatası`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+async function downloadContract(contractId, filename) {
+  clearAlert();
+  try {
+    const blobUrl = await fetchAuthenticatedBlobUrl(
+      `/api/tenants/${state.tenantId}/contracts/${contractId}?download=true`
+    );
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename || `${contractId}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+  } catch (err) {
+    showAlert(err.message, "error");
+  }
+}
+
+async function openOrderDocument(orderId) {
+  clearAlert();
+  try {
+    const blobUrl = await fetchAuthenticatedBlobUrl(
+      `/api/tenants/${state.tenantId}/orders/${orderId}/document`
+    );
+    els.poModalTitle.textContent = `Resmi Satın Alma Emri — ${orderId}`;
+    els.poDocFrame.src = blobUrl;
+    els.poModal.classList.remove("hidden");
+  } catch (err) {
+    showAlert(err.message, "error");
+  }
+}
+
+function closePoModal() {
+  els.poModal.classList.add("hidden");
+  if (els.poDocFrame.src && els.poDocFrame.src.startsWith("blob:")) {
+    URL.revokeObjectURL(els.poDocFrame.src);
+  }
+  els.poDocFrame.src = "about:blank";
+}
+
+async function receiveOrder(orderId) {
+  clearAlert();
+  try {
+    const updated = await apiRequest(
+      `/api/tenants/${state.tenantId}/orders/${orderId}/receive`,
+      { method: "POST" }
+    );
+    showAlert(
+      `${updated.order_id} teslim alındı! ${updated.quantity} adet ürün stoğa eklendi.`,
+      "success"
+    );
+    await loadDashboard();
+  } catch (err) {
+    showAlert(err.message, "error");
+  }
+}
+
 async function startWorkflow(productId) {
   clearAlert();
   try {
     const result = await apiRequest("/api/workflows/start", {
       method: "POST",
       body: JSON.stringify({
-        tenant_id: state.tenantId,
         product_id: productId,
-        user_name: state.userName,
-        role: state.role,
         use_live_llm: state.useLiveLlm,
       }),
     });
@@ -803,9 +897,6 @@ async function sendDecision(decision) {
     const result = await apiRequest(`/api/workflows/${state.activeThreadId}/decision`, {
       method: "POST",
       body: JSON.stringify({
-        tenant_id: state.tenantId,
-        user_name: state.userName,
-        role: state.role,
         decision,
         comment,
       }),
@@ -898,16 +989,27 @@ els.runEvalBtn.addEventListener("click", () => {
   runEvalSuiteUi().catch((e) => showAlert(e.message, "error"));
 });
 
+els.modalDownloadBtn.addEventListener("click", () => {
+  if (state.activeContractId) {
+    downloadContract(state.activeContractId, state.activeContractFile);
+  }
+});
+
 els.modalCloseBtn.addEventListener("click", closeContractModal);
 els.modalBackdrop.addEventListener("click", closeContractModal);
+els.poModalCloseBtn.addEventListener("click", closePoModal);
+els.poModalBackdrop.addEventListener("click", closePoModal);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeContractModal();
+  if (e.key === "Escape") {
+    closeContractModal();
+    closePoModal();
+  }
 });
 
 // İlk açılış
 applyTheme(localStorage.getItem("procurement_theme") || "dark");
 navigateTo(state.route, false);
-loadDemoAccounts().catch(() => {});
+initHealthAndDemoMode();
 
 const savedSession = localStorage.getItem("procureai_session");
 if (state.token && savedSession) {

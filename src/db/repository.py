@@ -46,73 +46,6 @@ class ProcurementRepository(ABC):
         """Belirli bir şirkete ait tek bir ürünü getirir."""
 
     @abstractmethod
-    def list_products(self, tenant_id: str) -> list[Product]:
-        """Bir şirkete ait tüm ürünleri (kritik ve sağlıklı stok dahil) listeler."""
-        tid = _require_tenant_id(tenant_id)
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                """
-                SELECT tenant_id, product_id, name, sku, current_stock,
-                       reorder_point, target_stock, unit, unit_budget_limit
-                FROM products
-                WHERE tenant_id = ?
-                ORDER BY product_id ASC
-                """,
-                (tid,),
-            ).fetchall()
-            return [Product(**dict(row)) for row in rows]
-        finally:
-            self._close_if_needed(conn)
-
-    def consume_product_stock(
-        self,
-        tenant_id: str,
-        product_id: str,
-        quantity: int,
-        reason: str = "uretim_simülasyonu",
-    ) -> Optional[Product]:
-        """
-        Demo ve testler için bir ürünün mevcut stoğunu güvenli şekilde azaltır
-        ve stock_movements tablosuna çıkış kaydı ekler.
-        """
-        tid = _require_tenant_id(tenant_id)
-        if quantity <= 0:
-            raise ValueError("Tüketim miktarı sıfırdan büyük olmalıdır.")
-
-        conn = self._connect()
-        try:
-            with conn:
-                row = conn.execute(
-                    """
-                    SELECT current_stock FROM products
-                    WHERE tenant_id = ? AND product_id = ?
-                    """,
-                    (tid, product_id),
-                ).fetchone()
-                if row is None:
-                    return None
-
-                new_stock = max(0, int(row["current_stock"]) - quantity)
-                conn.execute(
-                    """
-                    UPDATE products SET current_stock = ?
-                    WHERE tenant_id = ? AND product_id = ?
-                    """,
-                    (new_stock, tid, product_id),
-                )
-                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                conn.execute(
-                    """
-                    INSERT INTO stock_movements (tenant_id, product_id, movement_date, quantity_change, reason)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (tid, product_id, today_str, -quantity, reason),
-                )
-            return self.get_product(tid, product_id)
-        finally:
-            self._close_if_needed(conn)
-
     def list_critical_products(self, tenant_id: str) -> list[Product]:
         """Mevcut stoğu kritik eşiğe düşmüş (<= reorder_point) ürünleri listeler."""
 
@@ -136,6 +69,7 @@ class ProcurementRepository(ABC):
         grand_total: float,
         currency: str,
         lead_time_days: int,
+        thread_id: Optional[str] = None,
     ) -> LogisticsOrder:
         """Onaylanan satın alma önerisini resmi sipariş kaydına dönüştürür."""
 
@@ -146,6 +80,10 @@ class ProcurementRepository(ABC):
     @abstractmethod
     def list_purchase_orders(self, tenant_id: str) -> list[LogisticsOrder]:
         """Bir şirketin tüm satın alma siparişlerini listeler."""
+
+    def get_open_order_quantity(self, tenant_id: str, product_id: str) -> int:  # noqa: ARG002
+        """Henüz teslim alınmamış açık sipariş miktarını döndürür."""
+        return 0
 
 
 class SQLiteRepository(ProcurementRepository):
@@ -246,8 +184,23 @@ class SQLiteRepository(ProcurementRepository):
                         status TEXT NOT NULL,
                         estimated_delivery_date TEXT NOT NULL,
                         created_at TEXT NOT NULL,
+                        thread_id TEXT,
                         PRIMARY KEY (tenant_id, order_id)
                     );
+                    """
+                )
+                # Eski tablolarda thread_id sütunu yoksa ekle ve benzersiz indeks kur
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(purchase_orders)").fetchall()
+                }
+                if "thread_id" not in cols:
+                    conn.execute("ALTER TABLE purchase_orders ADD COLUMN thread_id TEXT")
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_purchase_orders_tenant_thread
+                    ON purchase_orders(tenant_id, thread_id)
+                    WHERE thread_id IS NOT NULL
                     """
                 )
         finally:
@@ -411,6 +364,7 @@ class SQLiteRepository(ProcurementRepository):
         grand_total: float,
         currency: str,
         lead_time_days: int,
+        thread_id: Optional[str] = None,
     ) -> LogisticsOrder:
         """Yeni bir satın alma siparişi oluşturur ve LogisticsOrder modeli döndürür."""
         tid = _require_tenant_id(tenant_id)
@@ -431,26 +385,32 @@ class SQLiteRepository(ProcurementRepository):
         conn = self._connect()
         try:
             with conn:
-                conn.execute(
-                    """
-                    INSERT INTO purchase_orders (
-                        tenant_id, order_id, product_id, supplier_id, quantity,
-                        grand_total, currency, status, estimated_delivery_date, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        order.tenant_id,
-                        order.order_id,
-                        order.product_id,
-                        order.supplier_id,
-                        order.quantity,
-                        order.grand_total,
-                        order.currency,
-                        order.status,
-                        order.estimated_delivery_date,
-                        order.created_at,
-                    ),
-                )
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO purchase_orders (
+                            tenant_id, order_id, product_id, supplier_id, quantity,
+                            grand_total, currency, status, estimated_delivery_date, created_at, thread_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            order.tenant_id,
+                            order.order_id,
+                            order.product_id,
+                            order.supplier_id,
+                            order.quantity,
+                            order.grand_total,
+                            order.currency,
+                            order.status,
+                            order.estimated_delivery_date,
+                            order.created_at,
+                            thread_id,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(
+                        f"Bu iş akışı (thread_id={thread_id}) için zaten bir sipariş oluşturulmuş."
+                    ) from exc
             return order
         finally:
             self._close_if_needed(conn)
@@ -489,5 +449,142 @@ class SQLiteRepository(ProcurementRepository):
                 (tid,),
             ).fetchall()
             return [LogisticsOrder(**dict(row)) for row in rows]
+        finally:
+            self._close_if_needed(conn)
+
+    def list_products(self, tenant_id: str) -> list[Product]:
+        """Bir şirkete ait tüm ürünleri (kritik ve sağlıklı stok dahil) listeler."""
+        tid = _require_tenant_id(tenant_id)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT tenant_id, product_id, name, sku, current_stock,
+                       reorder_point, target_stock, unit, unit_budget_limit
+                FROM products
+                WHERE tenant_id = ?
+                ORDER BY product_id ASC
+                """,
+                (tid,),
+            ).fetchall()
+            return [Product(**dict(row)) for row in rows]
+        finally:
+            self._close_if_needed(conn)
+
+    def consume_product_stock(
+        self,
+        tenant_id: str,
+        product_id: str,
+        quantity: int,
+        reason: str = "uretim_simülasyonu",
+    ) -> Optional[Product]:
+        """
+        Demo ve testler için bir ürünün mevcut stoğunu güvenli şekilde azaltır
+        ve stock_movements tablosuna çıkış kaydı ekler.
+        """
+        tid = _require_tenant_id(tenant_id)
+        if quantity <= 0:
+            raise ValueError("Tüketim miktarı sıfırdan büyük olmalıdır.")
+
+        conn = self._connect()
+        try:
+            with conn:
+                row = conn.execute(
+                    """
+                    SELECT current_stock FROM products
+                    WHERE tenant_id = ? AND product_id = ?
+                    """,
+                    (tid, product_id),
+                ).fetchone()
+                if row is None:
+                    return None
+
+                new_stock = max(0, int(row["current_stock"]) - quantity)
+                conn.execute(
+                    """
+                    UPDATE products SET current_stock = ?
+                    WHERE tenant_id = ? AND product_id = ?
+                    """,
+                    (new_stock, tid, product_id),
+                )
+                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (tenant_id, product_id, movement_date, quantity_change, reason)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (tid, product_id, today_str, -quantity, reason),
+                )
+            return self.get_product(tid, product_id)
+        finally:
+            self._close_if_needed(conn)
+
+    def get_open_order_quantity(self, tenant_id: str, product_id: str) -> int:
+        """Henüz teslim edilmemiş ('created' veya 'in_transit') açık sipariş toplamını döndürür."""
+        tid = _require_tenant_id(tenant_id)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(quantity), 0) AS total_qty
+                FROM purchase_orders
+                WHERE tenant_id = ? AND product_id = ? AND status IN ('created', 'in_transit')
+                """,
+                (tid, product_id),
+            ).fetchone()
+            return int(row["total_qty"]) if row is not None else 0
+        finally:
+            self._close_if_needed(conn)
+
+    def receive_purchase_order(self, tenant_id: str, order_id: str) -> Optional[LogisticsOrder]:
+        """
+        Açık bir siparişi 'delivered' durumuna getirir, ürün stoğunu sipariş miktarı kadar
+        artırır ve stock_movements tablosuna mal kabul girişi yazar.
+        """
+        tid = _require_tenant_id(tenant_id)
+        conn = self._connect()
+        try:
+            with conn:
+                row = conn.execute(
+                    """
+                    SELECT order_id, tenant_id, product_id, supplier_id, quantity,
+                           grand_total, currency, status, estimated_delivery_date, created_at
+                    FROM purchase_orders
+                    WHERE tenant_id = ? AND order_id = ?
+                    """,
+                    (tid, order_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row["status"] == "delivered":
+                    raise ValueError(f"'{order_id}' siparişi zaten teslim alınmış.")
+                if row["status"] == "cancelled":
+                    raise ValueError(f"'{order_id}' iptal edilmiş; teslim alınamaz.")
+
+                qty = int(row["quantity"])
+                product_id = str(row["product_id"])
+                conn.execute(
+                    """
+                    UPDATE purchase_orders SET status = 'delivered'
+                    WHERE tenant_id = ? AND order_id = ?
+                    """,
+                    (tid, order_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE products SET current_stock = current_stock + ?
+                    WHERE tenant_id = ? AND product_id = ?
+                    """,
+                    (qty, tid, product_id),
+                )
+                today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (tenant_id, product_id, movement_date, quantity_change, reason)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (tid, product_id, today_str, qty, f"mal_kabul:{order_id}"),
+                )
+            return self.get_purchase_order(tid, order_id)
         finally:
             self._close_if_needed(conn)

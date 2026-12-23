@@ -11,6 +11,7 @@
 #    tetiklemesini sağlamak.
 # ==============================================================================
 
+from datetime import datetime, timezone
 from typing import Optional
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -275,12 +276,15 @@ def run_procurement_agent(
 
     compared_suppliers.extend(over_budget_items)
 
-    # Supplier Research aşamasında MOQ veya teslim süresi nedeniyle elenen ham teklifleri de ekle
+    # Supplier Research aşamasında tarih, MOQ veya teslim süresi nedeniyle elenen ham teklifleri de ekle
     evaluated_ids = {item.supplier_id for item in compared_suppliers}
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     for raw_q in repo.get_supplier_quotes(tenant_id=tenant_id, product_id=product_id):
         if raw_q.supplier_id in evaluated_ids:
             continue
         reasons = []
+        if raw_q.valid_until < today_str:
+            reasons.append(f"teklif geçerlilik tarihi dolmuş ({raw_q.valid_until})")
         if raw_q.moq > quantity:
             reasons.append(f"MOQ={raw_q.moq} > sipariş {quantity} adet")
         if raw_q.lead_time_days > selected["quote"].lead_time_days:

@@ -4,8 +4,19 @@
 # tedarikçi tekliflerini çekmesi, MOQ/teslimat filtrelemesi ve puanlamasıdır.
 # ==============================================================================
 
+from datetime import datetime, timezone
+
 from langchain_core.tools import tool
 from src.db.repository import ProcurementRepository
+
+
+def _is_quote_valid(valid_until: str, today_str: str) -> bool:
+    """Teklifin geçerlilik tarihinin (YYYY-MM-DD) henüz dolmamış olduğunu doğrular."""
+    try:
+        datetime.strptime(valid_until.strip(), "%Y-%m-%d")
+    except ValueError:
+        return False
+    return valid_until.strip() >= today_str
 
 
 def create_supplier_tools(repo: ProcurementRepository, tenant_id: str) -> list:
@@ -28,12 +39,15 @@ def create_supplier_tools(repo: ProcurementRepository, tenant_id: str) -> list:
         göre filtreler; ardından fiyat, hız ve güvenilirlik puanına göre sıralar.
         """
         quotes = repo.get_supplier_quotes(tenant_id=tenant_id, product_id=product_id)
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        # 1) Önce şartları karşılayan uygun teklifleri ayıkla
+        # 1) Önce geçerlilik tarihi dolmamış, MOQ ve teslimat şartlarını karşılayan teklifleri ayıkla
         eligible = [
             q
             for q in quotes
-            if q.moq <= required_quantity and q.lead_time_days <= max_lead_time_days
+            if _is_quote_valid(q.valid_until, today_str)
+            and q.moq <= required_quantity
+            and q.lead_time_days <= max_lead_time_days
         ]
         if not eligible:
             return []

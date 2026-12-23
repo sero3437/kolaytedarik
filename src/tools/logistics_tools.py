@@ -4,6 +4,8 @@
 # veritabanında resmi sipariş oluşturması ve durumunu takip etmesidir.
 # ==============================================================================
 
+from typing import Optional
+
 from langchain_core.tools import tool
 from src.db.repository import ProcurementRepository
 
@@ -19,6 +21,7 @@ def create_logistics_tools(repo: ProcurementRepository, tenant_id: str) -> list:
         grand_total: float,
         lead_time_days: int,
         currency: str = "TRY",
+        thread_id: Optional[str] = None,
     ) -> dict:
         """Onaylanmış satın alma kararını resmi sipariş kaydına dönüştürür."""
         order = repo.create_purchase_order(
@@ -29,6 +32,7 @@ def create_logistics_tools(repo: ProcurementRepository, tenant_id: str) -> list:
             grand_total=grand_total,
             currency=currency,
             lead_time_days=lead_time_days,
+            thread_id=thread_id,
         )
         return order.model_dump()
 

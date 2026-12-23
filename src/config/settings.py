@@ -80,6 +80,27 @@ class Settings(BaseSettings):
         description="Sözleşme belgelerinin bulunduğu klasör",
     )
 
+    # Güvenlik, Oturum ve Demo Modu ayarları
+    demo_mode: bool = Field(
+        default=False,
+        description="Demo modu (True ise hızlı giriş, demo sıfırlama ve admin rol geçişi açılır)",
+    )
+    session_ttl_seconds: int = Field(
+        default=3600,
+        ge=60,
+        description="Oturum token geçerlilik süresi (saniye)",
+    )
+    login_max_attempts: int = Field(
+        default=5,
+        ge=1,
+        description="Zaman penceresi içinde izin verilen azami başarısız giriş denemesi",
+    )
+    login_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        description="Giriş hız sınırı (rate limit) zaman penceresi (saniye)",
+    )
+
 
 # "def" Python'da bir fonksiyon (iş yapan kod bloğu) tanımlar.
 # "-> Settings" bu fonksiyonun geriye bir Settings nesnesi döndüreceğini belirtir.

@@ -59,11 +59,30 @@ def run_inventory_agent(
     urgency = metrics["suggested_urgency"]
     days_left = metrics["days_until_stockout"]
     days_text = f"{days_left} gün" if days_left is not None else "tüketim verisi yok"
+    open_qty = int(metrics.get("open_order_quantity", 0))
+    if metrics["current_stock"] <= metrics["reorder_point"]:
+        stock_status_text = (
+            f"Mevcut stok ({metrics['current_stock']} adet) kritik eşiğin "
+            f"({metrics['reorder_point']} adet) altında veya eşit."
+        )
+    else:
+        stock_status_text = (
+            f"Mevcut stok ({metrics['current_stock']} adet) kritik eşiğin "
+            f"({metrics['reorder_point']} adet) üzerinde (sağlıklı seviye)."
+        )
+    open_order_text = (
+        f" Açık siparişlerde bekleyen {open_qty} adet bulunuyor (etkin stok: {metrics.get('effective_stock', metrics['current_stock'])} adet)."
+        if open_qty > 0
+        else ""
+    )
+    order_text = (
+        f"Hedef stok ({metrics['target_stock']} adet) için {metrics['recommended_quantity']} adet sipariş önerildi."
+        if metrics["recommended_quantity"] > 0
+        else f"Hedef stok ({metrics['target_stock']} adet) açık siparişlerle zaten karşılandığı için yeni sipariş gerekmiyor."
+    )
     reasoning = (
-        f"Mevcut stok ({metrics['current_stock']} adet) kritik eşiğin ({metrics['reorder_point']} adet) "
-        f"altında. Günlük ortalama tüketim {metrics['daily_burn_rate']} adet; tahmini tükenme süresi: "
-        f"{days_text}. Hedef stok ({metrics['target_stock']} adet) için {metrics['recommended_quantity']} "
-        f"adet sipariş önerildi."
+        f"{stock_status_text}{open_order_text} Günlük ortalama tüketim {metrics['daily_burn_rate']} adet; "
+        f"tahmini tükenme süresi: {days_text}. {order_text}"
     )
 
     if llm is not None:

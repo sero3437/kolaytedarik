@@ -31,6 +31,7 @@ class ProcurementState(TypedDict):
     tenant_id: str        # İşlemin ait olduğu şirket (Multi-Tenant izolasyon anahtarı)
     product_id: str       # Sipariş süreci başlatılan ürünün kodu
     trigger_reason: str   # Sürecin neden başladığı (ör. "critical_stock")
+    thread_id: Optional[str]  # Oturum (workflow) kimliği; DB'de mükerrer siparişi engeller
 
     # --- Ajanların Doldurduğu Ayrık Alanlar (Her alanın tek bir sahibi vardır) ---
     inventory_analysis: Optional[InventoryAnalysis]      # Inventory Agent doldurur
@@ -57,12 +58,14 @@ def create_initial_state(
     product_id: str,
     trigger_reason: str = "critical_stock",
     max_retries: int = 2,
+    thread_id: Optional[str] = None,
 ) -> ProcurementState:
     """Yeni bir satın alma iş akışı başlatmak için temiz bir başlangıç State'i üretir."""
     return ProcurementState(
         tenant_id=tenant_id,
         product_id=product_id,
         trigger_reason=trigger_reason,
+        thread_id=thread_id,
         inventory_analysis=None,
         supplier_quotes=[],
         contract_clauses=[],

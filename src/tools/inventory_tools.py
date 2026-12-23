@@ -61,11 +61,17 @@ def create_inventory_tools(repo: ProcurementRepository, tenant_id: str) -> list:
             round(product.current_stock / daily_burn_rate, 1) if daily_burn_rate > 0 else None
         )
 
-        # Hedef stoğa tamamlamak için gereken sipariş miktarı (en az 1 adet)
-        recommended_quantity = max(product.target_stock - product.current_stock, 1)
+        # Mevcut stok + henüz teslim alınmamış açık siparişler birlikte değerlendirilir
+        open_order_qty = repo.get_open_order_quantity(tenant_id=tenant_id, product_id=product_id)
+        effective_stock = product.current_stock + open_order_qty
+
+        # Hedef stoğa tamamlamak için gereken sipariş miktarı (açık siparişler yeterliyse 0)
+        recommended_quantity = max(product.target_stock - effective_stock, 0)
 
         # Basit ve deterministik aciliyet sınıflandırması
-        if product.current_stock == 0 or (days_until_stockout is not None and days_until_stockout <= 3):
+        if recommended_quantity == 0:
+            urgency = "low"
+        elif product.current_stock == 0 or (days_until_stockout is not None and days_until_stockout <= 3):
             urgency = "critical"
         elif product.current_stock <= product.reorder_point:
             urgency = "high"
@@ -79,6 +85,8 @@ def create_inventory_tools(repo: ProcurementRepository, tenant_id: str) -> list:
             "current_stock": product.current_stock,
             "reorder_point": product.reorder_point,
             "target_stock": product.target_stock,
+            "open_order_quantity": open_order_qty,
+            "effective_stock": effective_stock,
             "total_consumed_in_period": total_consumed,
             "observed_days": observed_days,
             "daily_burn_rate": daily_burn_rate,

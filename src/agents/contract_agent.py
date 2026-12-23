@@ -32,15 +32,33 @@ class ContractExtractionOutput(BaseModel):
     notes: str = Field(default="", description="Kısa analiz notu")
 
 
-# İndirim yüzdesi ve vade günü yakalamak için deterministik regex kalıpları
+# İndirim yüzdesi, kademeli indirim ve vade günü yakalamak için deterministik regex kalıpları
 _PERCENT_RE = re.compile(r"%\s*(\d+(?:[.,]\d+)?)")
+_TIER_DISCOUNT_RE = re.compile(
+    r"(\d+)\s*adet\s*(?:ve\s*)?(?:üzeri|üstü)[^%]{0,80}?%\s*(\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
 _PAYMENT_DAYS_RE = re.compile(r"(\d+)\s*gün\s*(?:vadeli|içinde|vade)", re.IGNORECASE)
 
 
-def _infer_discount_rate(text: str, title: str) -> Optional[float]:
+def _extract_discount_tiers(text: str) -> list[tuple[int, float]]:
+    """Metindeki '(min_adet, indirim_orani)' kademelerini küçükten büyüğe sıralı döndürür."""
+    tiers: list[tuple[int, float]] = []
+    for min_qty_str, pct_str in _TIER_DISCOUNT_RE.findall(text):
+        tiers.append((int(min_qty_str), float(pct_str.replace(",", "."))))
+    tiers.sort(key=lambda item: item[0])
+    return tiers
+
+
+def _infer_discount_rate(
+    text: str,
+    title: str,
+    order_quantity: Optional[int] = None,
+) -> Optional[float]:
     """
     Sadece indirim/iskonto maddelerinden oran çıkarır; gecikme cezası yüzdelerini
     yanlışlıkla indirim sanmamak için bağlam kontrolü yapar.
+    Kademeli indirim (ör. 100+ -> %10, 250+ -> %14) varsa order_quantity'ye göre seçer.
     """
     lowered = normalize_turkish_text(f"{title} {text}")
     if "ceza" in lowered and "indirim" not in lowered and "iskonto" not in lowered:
@@ -48,10 +66,16 @@ def _infer_discount_rate(text: str, title: str) -> Optional[float]:
     if not any(k in lowered for k in ("indirim", "iskonto", "tenzilat")):
         return None
 
+    tiers = _extract_discount_tiers(text)
+    if tiers:
+        if order_quantity is None:
+            return tiers[0][1]
+        matched = [pct for min_qty, pct in tiers if order_quantity >= min_qty]
+        return max(matched) if matched else 0.0
+
     matches = _PERCENT_RE.findall(text)
     if not matches:
         return None
-    # İlk geçerli indirimi al (ör. 100 adet üstü %10; %0 yazıyorsa 0.0 döner)
     return float(matches[0].replace(",", "."))
 
 
@@ -67,6 +91,7 @@ def _infer_payment_days(text: str, title: str) -> Optional[int]:
 def extract_clauses_deterministic(
     tenant_id: str,
     results: list[SearchResult],
+    order_quantity: Optional[int] = None,
 ) -> list[ContractClause]:
     """
     API anahtarı olmadığında (veya offline testlerde) çalışan deterministik çıkarıcı.
@@ -87,7 +112,11 @@ def extract_clauses_deterministic(
                 clause_number=chunk.clause_number,
                 title=chunk.title,
                 summary=summary,
-                discount_rate=_infer_discount_rate(summary, chunk.title),
+                discount_rate=_infer_discount_rate(
+                    summary,
+                    chunk.title,
+                    order_quantity=order_quantity,
+                ),
                 payment_terms_days=_infer_payment_days(summary, chunk.title),
                 citation=chunk.citation,
             )
@@ -148,11 +177,18 @@ def run_contract_agent(
         }
 
     allowed_citations = {r.chunk.citation for r in unique_results}
+    chunk_by_citation = {r.chunk.citation: r.chunk for r in unique_results}
+    inventory = state.get("inventory_analysis")
+    order_quantity = inventory.recommended_quantity if inventory is not None else None
     audit_notes: list[str] = []
     errors: list[str] = []
 
     if llm is None:
-        validated_clauses = extract_clauses_deterministic(tenant_id=tenant_id, results=unique_results)
+        validated_clauses = extract_clauses_deterministic(
+            tenant_id=tenant_id,
+            results=unique_results,
+            order_quantity=order_quantity,
+        )
         audit_notes.append(
             f"Contract Agent (deterministik): {len(validated_clauses)} aktif sözleşme maddesi çıkarıldı."
         )
@@ -178,7 +214,7 @@ def run_contract_agent(
             [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
         )
 
-        # HALÜSİNASYON VE İZOLASYON KORUMA KATMANI (Citation Guardrail)
+        # HALÜSİNASYON, İZOLASYON VE İNDİRİM ORANI DOĞRULAMA KATMANI
         validated_clauses = []
         blocked_count = 0
         for clause in raw_output.clauses:
@@ -194,6 +230,27 @@ def run_contract_agent(
                     f"Contract Agent halüsinasyon engeli: Geçersiz kaynak '{clause.citation}' reddedildi."
                 )
                 continue
+            if clause.discount_rate is not None:
+                source_chunk = chunk_by_citation[clause.citation]
+                expected_rate = _infer_discount_rate(
+                    source_chunk.text,
+                    source_chunk.title,
+                    order_quantity=order_quantity,
+                )
+                allowed_rates = (
+                    {expected_rate}
+                    if expected_rate is not None
+                    else set()
+                )
+                if order_quantity is None:
+                    allowed_rates.update(pct for _, pct in _extract_discount_tiers(source_chunk.text))
+                if clause.discount_rate not in allowed_rates:
+                    blocked_count += 1
+                    errors.append(
+                        f"Contract Agent indirim doğrulama engeli: '{clause.citation}' için "
+                        f"bildirilen %{clause.discount_rate} oranı madde metniyle uyuşmuyor."
+                    )
+                    continue
             validated_clauses.append(clause)
 
         audit_notes.append(

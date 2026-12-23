@@ -316,8 +316,8 @@ def test_evaluation_suite_achieves_100_percent_and_writes_report(tmp_path: Path)
     report_path = tmp_path / "eval_report.json"
     report = run_evaluation_suite(json_report_path=str(report_path))
 
-    assert report.total_cases == 8
-    assert report.passed_cases == 8
+    assert report.total_cases == 9
+    assert report.passed_cases == 9
     assert report.overall_pass_rate == 100.0
     assert report.rag_precision_score == 100.0
     assert report.expired_contract_leak_rate == 0.0

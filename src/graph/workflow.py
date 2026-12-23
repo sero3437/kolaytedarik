@@ -72,14 +72,18 @@ def make_thread_id(
 
 def route_after_inventory(
     state: ProcurementState,
-) -> Literal["start_parallel_research", "escalate_failure"]:
+) -> Literal["start_parallel_research", "no_order_needed", "escalate_failure"]:
     """
     ROUTER 1 (Düz Python kuralı):
     Inventory Agent ürünü bulamadıysa paralel ajanları hiç çalıştırmadan
-    doğrudan hata/eskalasyon düğümüne yönlendirir (gereksiz maliyet yok).
+    doğrudan hata/eskalasyon düğümüne yönlendirir.
+    Açık siparişler hedef stoğu zaten karşılıyorsa 'no_order_needed' ile sonlandırır.
     """
-    if state.get("inventory_analysis") is None:
+    analysis = state.get("inventory_analysis")
+    if analysis is None:
         return "escalate_failure"
+    if analysis.recommended_quantity <= 0:
+        return "no_order_needed"
     return "start_parallel_research"
 
 
@@ -267,6 +271,16 @@ def build_procurement_graph(
             "audit_log": [f"Orkestrasyon Durduruldu: {reason}"],
         }
 
+    def no_order_needed_node(state: ProcurementState) -> dict:
+        return {
+            "status": "completed",
+            "current_step": "no_order_needed",
+            "recommendation": None,
+            "audit_log": [
+                "Orkestrasyon: Açık siparişler hedef stoğu zaten karşıladığı için yeni sipariş oluşturulmadı."
+            ],
+        }
+
     # --- Graf Kurulumu ---
     builder = StateGraph(ProcurementState)
 
@@ -285,6 +299,7 @@ def build_procurement_graph(
     _register("human_approval", human_approval_node)
     _register("logistics", logistics_node)
     _register("reject_order", reject_order_node)
+    _register("no_order_needed", no_order_needed_node)
     _register("escalate_failure", escalate_failure_node)
 
     # 1) Giriş: Envanter Analizi
@@ -294,6 +309,7 @@ def build_procurement_graph(
         route_after_inventory,
         {
             "start_parallel_research": "start_parallel_research",
+            "no_order_needed": "no_order_needed",
             "escalate_failure": "escalate_failure",
         },
     )
@@ -329,6 +345,7 @@ def build_procurement_graph(
     # 5) Çıkış noktaları
     builder.add_edge("logistics", END)
     builder.add_edge("reject_order", END)
+    builder.add_edge("no_order_needed", END)
     builder.add_edge("escalate_failure", END)
 
     return builder.compile(checkpointer=active_checkpointer)
@@ -365,6 +382,7 @@ def start_procurement_workflow(
         product_id=product_id,
         trigger_reason=trigger_reason,
         max_retries=max_retries,
+        thread_id=resolved_thread_id,
     )
     # config: LangGraph Checkpointer'a thread_id'yi, WorkflowTracer'a trace_id'yi iletir
     config = {"configurable": {"thread_id": resolved_thread_id, "trace_id": resolved_trace_id}}

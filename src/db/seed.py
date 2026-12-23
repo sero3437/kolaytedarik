@@ -126,6 +126,25 @@ def seed_database(repo: SQLiteRepository) -> None:
         repo._close_if_needed(conn)
 
 
+def seed_database_if_empty(repo: SQLiteRepository) -> bool:
+    """
+    Şemayı oluşturur; yalnızca veritabanında hiç ürün yoksa örnek demo verisini yükler.
+    Mevcut siparişler ve stok değişiklikleri uygulama yeniden başladığında korunur.
+    """
+    repo.init_schema()
+    conn = repo._connect()
+    try:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()
+        count = int(row["cnt"]) if row is not None else 0
+    finally:
+        repo._close_if_needed(conn)
+
+    if count == 0:
+        seed_database(repo)
+        return True
+    return False
+
+
 # Bu blok sadece dosya doğrudan terminalden ("python -m src.db.seed") çalıştırıldığında çalışır.
 if __name__ == "__main__":
     settings = get_settings()

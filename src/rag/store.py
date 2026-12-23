@@ -211,10 +211,16 @@ class ChromaHybridContractStore(ContractSearchStore):
             query_embeddings=[query_vector],
             where=where_filter,
             n_results=candidate_count,
-            include=["metadatas"],
+            include=["metadatas", "distances"],
         )
         vector_ranked_ids: list[str] = (vector_raw.get("ids") or [[]])[0]
+        vector_distances: list[float] = (vector_raw.get("distances") or [[]])[0]
         vector_rank_map = {cid: rank for rank, cid in enumerate(vector_ranked_ids, start=1)}
+        # Cosine space'de similarity = 1.0 - distance
+        vector_sim_map = {
+            cid: (1.0 - float(dist))
+            for cid, dist in zip(vector_ranked_ids, vector_distances)
+        }
 
         # Adım 3: BM25 KELİME ARAMASI (Yalnızca filtrelenmiş belgeler üzerinde!)
         tokenized_corpus = [tokenize_turkish(chunk_by_id[cid].text) for cid in filtered_ids]
@@ -232,14 +238,19 @@ class ChromaHybridContractStore(ContractSearchStore):
             )
             bm25_rank_map = {cid: rank for rank, (cid, _) in enumerate(scored_pairs[:candidate_count], start=1)}
 
-        # Adım 4: RECIPROCAL RANK FUSION (RRF, k=60)
-        # Formül: rrf_score = 1 / (60 + vector_rank) + 1 / (60 + bm25_rank)
+        # Adım 4: RECIPROCAL RANK FUSION (RRF, k=60) + ALAKA EŞİĞİ (Relevance Threshold)
+        # Alakasız sorgularda (ör. "uzay gemisi pizza") sahte eşleşme dönmemesi için
+        # ya BM25 kelime eşleşmesi bulunmalı ya da vektör benzerliği >= 0.20 olmalıdır.
+        min_vector_similarity = 0.20
         rrf_k = 60
         results: list[SearchResult] = []
         for cid, chunk in chunk_by_id.items():
             v_rank = vector_rank_map.get(cid)
             b_rank = bm25_rank_map.get(cid)
+            v_sim = vector_sim_map.get(cid, 0.0)
             if v_rank is None and b_rank is None:
+                continue
+            if b_rank is None and v_sim < min_vector_similarity:
                 continue
 
             score = 0.0
