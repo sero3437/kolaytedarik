@@ -1,0 +1,261 @@
+# ==============================================================================
+# HİBRİT ARAMA DEPOSU: VEKTÖR (ChromaDB) + KELİME (BM25) + RRF (store.py)
+# Amacı:
+# 1) ContractSearchStore arayüzü ile vektör veritabanını soyutlamak (yarın
+#    PostgreSQL + pgvector'a geçmek istersek sadece yeni bir sınıf ekleriz).
+# 2) PRE-FILTERING (Ön Filtreleme): Arama yapılmadan ÖNCE tenant_id ve
+#    status="active" filtresi uygulanır -> ne vektör arama ne de BM25,
+#    başka şirketin veya süresi dolmuş sözleşmelerin metnine dokunamaz!
+# 3) HYBRID SEARCH + RRF: Anlamsal (vektör) arama ile tam kelime (BM25)
+#    aramasını Reciprocal Rank Fusion (RRF) formülüyle birleştirir.
+# ==============================================================================
+
+import uuid
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Optional
+
+import chromadb
+from pydantic import BaseModel, Field
+from rank_bm25 import BM25Okapi
+
+from src.rag.chunker import ContractChunk
+from src.rag.embeddings import EmbeddingProvider, tokenize_turkish
+
+
+class SearchResult(BaseModel):
+    """Hibrit aramadan dönen tek bir sözleşme maddesi ve sıralama skorları."""
+
+    chunk: ContractChunk
+    vector_rank: Optional[int] = Field(
+        default=None,
+        description="Vektör (anlamsal) aramadaki sırası (1 = en iyi)",
+    )
+    bm25_rank: Optional[int] = Field(
+        default=None,
+        description="BM25 (kelime) aramasındaki sırası (1 = en iyi)",
+    )
+    rrf_score: float = Field(..., description="Reciprocal Rank Fusion birleşik puanı")
+
+
+class ContractSearchStore(ABC):
+    """Tüm sözleşme arama depolarının (ChromaDB, pgvector vb.) ortak arayüzü."""
+
+    @abstractmethod
+    def upsert_chunks(self, chunks: list[ContractChunk]) -> int:
+        """Sözleşme parçalarını vektör deposuna ekler veya günceller."""
+
+    @abstractmethod
+    def hybrid_search(
+        self,
+        tenant_id: str,
+        query: str,
+        supplier_id: Optional[str] = None,
+        active_only: bool = True,
+        top_k: int = 5,
+    ) -> list[SearchResult]:
+        """Şirket ve aktiflik filtresiyle Hibrit (Vektör + BM25) arama yapar."""
+
+
+def _build_chroma_where(
+    tenant_id: str,
+    supplier_id: Optional[str] = None,
+    active_only: bool = True,
+) -> dict[str, Any]:
+    """
+    ChromaDB'nin 'where' filtre sözdizimini güvenli şekilde oluşturur.
+    Not: Chroma tek koşulda düz sözlük, 2+ koşulda {"$and": [...]} bekler.
+    """
+    if not tenant_id or not tenant_id.strip():
+        raise ValueError("Güvenlik hatası: RAG aramasında tenant_id boş olamaz!")
+
+    conditions: list[dict[str, Any]] = [{"tenant_id": tenant_id.strip()}]
+    if active_only:
+        conditions.append({"status": "active"})
+    if supplier_id and supplier_id.strip():
+        conditions.append({"supplier_id": supplier_id.strip()})
+
+    if len(conditions) == 1:
+        return conditions[0]
+    return {"$and": conditions}
+
+
+def _chunk_from_chroma_record(chunk_id: str, document: str, meta: dict[str, Any]) -> ContractChunk:
+    """ChromaDB'den dönen ham kayıt ve metadata sözlüğünü tekrar ContractChunk nesnesine çevirir."""
+    return ContractChunk(
+        chunk_id=chunk_id,
+        text=document,
+        tenant_id=str(meta["tenant_id"]),
+        contract_id=str(meta["contract_id"]),
+        supplier_id=str(meta["supplier_id"]),
+        supplier_name=str(meta["supplier_name"]),
+        status=meta["status"],
+        effective_year=int(meta["effective_year"]),
+        clause_number=str(meta["clause_number"]),
+        title=str(meta["title"]),
+        source_file=str(meta["source_file"]),
+        citation=str(meta["citation"]),
+    )
+
+
+class ChromaHybridContractStore(ContractSearchStore):
+    """ChromaDB (Vektör) + BM25 (Kelime) + RRF birleştiricili yerel hibrit arama deposu."""
+
+    def __init__(
+        self,
+        embedding_provider: EmbeddingProvider,
+        persist_directory: Optional[str] = "data/chroma_db",
+        collection_name: str = "procurement_contracts",
+    ) -> None:
+        self._embedder = embedding_provider
+
+        if persist_directory is None:
+            # Bellek içi mod (testler): Testlerin birbirine karışmaması için her kurulumda
+            # benzersiz bir koleksiyon adı kullanılır.
+            self._client = chromadb.EphemeralClient()
+            resolved_name = f"{collection_name}_{uuid.uuid4().hex[:8]}"
+        else:
+            Path(persist_directory).mkdir(parents=True, exist_ok=True)
+            self._client = chromadb.PersistentClient(path=persist_directory)
+            resolved_name = collection_name
+
+        self._collection = self._client.get_or_create_collection(
+            name=resolved_name,
+            metadata={
+                "hnsw:space": "cosine",
+                "embedding_provider": self._embedder.provider_name,
+            },
+        )
+
+        # Altın Kural Kontrolü: Kayıtlı koleksiyon başka bir Embedding modeliyle açıldıysa uyar!
+        existing_provider = (self._collection.metadata or {}).get("embedding_provider")
+        if existing_provider and existing_provider != self._embedder.provider_name:
+            raise ValueError(
+                f"Embedding modeli uyuşmazlığı! Koleksiyon '{existing_provider}' ile oluşturulmuş "
+                f"ancak şu an '{self._embedder.provider_name}' kullanılıyor. "
+                "Lütfen koleksiyonu yeniden indeksleyin (re-index) veya aynı modeli kullanın."
+            )
+
+    def upsert_chunks(self, chunks: list[ContractChunk]) -> int:
+        """Sözleşme parçalarını embedding vektörleriyle birlikte ChromaDB'ye yazar."""
+        if not chunks:
+            return 0
+
+        ids = [c.chunk_id for c in chunks]
+        documents = [c.text for c in chunks]
+        vectors = self._embedder.embed_documents(documents)
+        metadatas = [
+            {
+                "tenant_id": c.tenant_id,
+                "contract_id": c.contract_id,
+                "supplier_id": c.supplier_id,
+                "supplier_name": c.supplier_name,
+                "status": c.status,
+                "effective_year": c.effective_year,
+                "clause_number": c.clause_number,
+                "title": c.title,
+                "source_file": c.source_file,
+                "citation": c.citation,
+            }
+            for c in chunks
+        ]
+
+        self._collection.upsert(
+            ids=ids,
+            embeddings=vectors,
+            documents=documents,
+            metadatas=metadatas,
+        )
+        return len(chunks)
+
+    def hybrid_search(
+        self,
+        tenant_id: str,
+        query: str,
+        supplier_id: Optional[str] = None,
+        active_only: bool = True,
+        top_k: int = 5,
+    ) -> list[SearchResult]:
+        """
+        1. Önce metadata ile (tenant_id + status + supplier_id) filtreler.
+        2. Filtrelenen havuzda Vektör araması yapar.
+        3. Aynı filtrelenmiş havuzda BM25 kelime araması yapar.
+        4. İki sıralamayı RRF (k=60) ile birleştirip en iyi 'top_k' sonucu döndürür.
+        """
+        where_filter = _build_chroma_where(
+            tenant_id=tenant_id,
+            supplier_id=supplier_id,
+            active_only=active_only,
+        )
+
+        # Adım 1: ÖN FİLTRELEME — sadece yetkili ve geçerli parçaları çek
+        filtered_records = self._collection.get(
+            where=where_filter,
+            include=["documents", "metadatas"],
+        )
+        filtered_ids: list[str] = filtered_records.get("ids") or []
+        if not filtered_ids:
+            return []
+
+        filtered_docs: list[str] = filtered_records["documents"]
+        filtered_metas: list[dict[str, Any]] = filtered_records["metadatas"]
+
+        chunk_by_id: dict[str, ContractChunk] = {}
+        for cid, doc, meta in zip(filtered_ids, filtered_docs, filtered_metas):
+            chunk_by_id[cid] = _chunk_from_chroma_record(cid, doc, meta)
+
+        # Adım 2: VEKTÖR ARAMASI (Chroma HNSW kosinüs benzerliği + aynı where filtresi)
+        query_vector = self._embedder.embed_query(query)
+        candidate_count = min(len(filtered_ids), max(top_k * 2, 10))
+        vector_raw = self._collection.query(
+            query_embeddings=[query_vector],
+            where=where_filter,
+            n_results=candidate_count,
+            include=["metadatas"],
+        )
+        vector_ranked_ids: list[str] = (vector_raw.get("ids") or [[]])[0]
+        vector_rank_map = {cid: rank for rank, cid in enumerate(vector_ranked_ids, start=1)}
+
+        # Adım 3: BM25 KELİME ARAMASI (Yalnızca filtrelenmiş belgeler üzerinde!)
+        tokenized_corpus = [tokenize_turkish(chunk_by_id[cid].text) for cid in filtered_ids]
+        query_tokens = tokenize_turkish(query)
+        bm25_rank_map: dict[str, int] = {}
+
+        if query_tokens and any(tokenized_corpus):
+            bm25 = BM25Okapi(tokenized_corpus)
+            scores = bm25.get_scores(query_tokens)
+            # Sadece pozitif BM25 eşleşmesi alan parçaları yüksekten düşüğe sırala
+            scored_pairs = sorted(
+                ((cid, float(score)) for cid, score in zip(filtered_ids, scores) if score > 0.0),
+                key=lambda item: item[1],
+                reverse=True,
+            )
+            bm25_rank_map = {cid: rank for rank, (cid, _) in enumerate(scored_pairs[:candidate_count], start=1)}
+
+        # Adım 4: RECIPROCAL RANK FUSION (RRF, k=60)
+        # Formül: rrf_score = 1 / (60 + vector_rank) + 1 / (60 + bm25_rank)
+        rrf_k = 60
+        results: list[SearchResult] = []
+        for cid, chunk in chunk_by_id.items():
+            v_rank = vector_rank_map.get(cid)
+            b_rank = bm25_rank_map.get(cid)
+            if v_rank is None and b_rank is None:
+                continue
+
+            score = 0.0
+            if v_rank is not None:
+                score += 1.0 / (rrf_k + v_rank)
+            if b_rank is not None:
+                score += 1.0 / (rrf_k + b_rank)
+
+            results.append(
+                SearchResult(
+                    chunk=chunk,
+                    vector_rank=v_rank,
+                    bm25_rank=b_rank,
+                    rrf_score=round(score, 6),
+                )
+            )
+
+        results.sort(key=lambda item: item.rrf_score, reverse=True)
+        return results[:top_k]

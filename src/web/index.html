@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProcureAI SaaS — Otonom Çok Kiracılı Satın Alma Platformu</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SOL GEZİNTİ MENÜSÜ (SIDEBAR) -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo">P</div>
+        <div>
+          <div class="brand-name">ProcureAI</div>
+          <div class="brand-tag">Enterprise B2B SaaS</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu" aria-label="Ana Menü">
+        <a href="/" class="nav-item active" data-route="/">
+          <span class="nav-icon">◈</span>
+          <span>Kontrol Merkezi</span>
+        </a>
+        <a href="/orders" class="nav-item" data-route="/orders">
+          <span class="nav-icon">▤</span>
+          <span>Siparişler &amp; Lojistik</span>
+          <span id="navOrderBadge" class="nav-pill">0</span>
+        </a>
+        <a href="/contracts" class="nav-item" data-route="/contracts">
+          <span class="nav-icon">§</span>
+          <span>Sözleşmeler &amp; RAG</span>
+        </a>
+        <a href="/eval" class="nav-item" data-route="/eval">
+          <span class="nav-icon">✓</span>
+          <span>Güvenlik &amp; Eval</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="identity-card">
+          <div class="identity-label">Aktif Kimlik (TenantContext)</div>
+          <div id="sidebarUser" class="identity-user">Ece Operatör</div>
+          <div class="identity-meta">
+            <span id="sidebarTenant" class="badge badge-info">tenant_alpha</span>
+            <span id="sidebarRole" class="badge badge-purple">operator</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- SAĞ ANA ÇALIŞMA ALANI -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="page-heading">
+          <h1 id="pageTitle">Kontrol Merkezi</h1>
+          <p id="pageSubtitle">Kritik stok takibi, 5 ajanlı orkestrasyon ve yetkili onay kapısı</p>
+        </div>
+
+        <div class="controls">
+          <!-- Yalnızca Admin girişinde görünen Şirket + Demo Rol Geçişi -->
+          <div id="adminControls" class="admin-controls hidden">
+            <label class="control-group">
+              <span>Şirket (Admin)</span>
+              <select id="tenantSelect">
+                <option value="tenant_alpha">Alpha Elektronik A.Ş.</option>
+                <option value="tenant_beta">Beta Medikal Ltd.</option>
+              </select>
+            </label>
+
+            <label class="control-group">
+              <span>Demo Rol Geçişi (Admin)</span>
+              <select id="roleSelect">
+                <option value="viewer">Viewer (İzleyici)</option>
+                <option value="operator">Operator (Başlatır)</option>
+                <option value="approver">Approver (Onaylar)</option>
+                <option value="admin">Admin (Yönetici)</option>
+              </select>
+            </label>
+
+            <button id="returnAdminBtn" class="btn btn-secondary btn-sm hidden" type="button">
+              Admin'e Dön
+            </button>
+          </div>
+
+          <!-- Normal kullanıcılar (veya kilitli görünüm) için sabit yetki rozeti -->
+          <div id="lockedUserBadge" class="locked-badge">
+            <span id="lockedUserText">Yetki Yükleniyor...</span>
+          </div>
+
+          <label class="toggle-pill" title=".env dosyasında GEMINI_API_KEY tanımlıysa canlı LLM kullanılabilir">
+            <input id="liveLlmToggle" type="checkbox" />
+            <span id="liveLlmLabel">Offline Mod</span>
+          </label>
+
+          <button id="themeToggleBtn" class="btn btn-secondary" type="button">Açık Tema</button>
+          <button id="resetDemoBtn" class="btn btn-ghost" type="button">Sıfırla</button>
+          <button id="logoutBtn" class="btn btn-ghost" type="button">Çıkış Yap</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="alertBanner" class="alert hidden" role="alert"></div>
+
+        <!-- ============================================================== -->
+        <!-- SAYFA 1: KONTROL MERKEZİ (/)                                   -->
+        <!-- ============================================================== -->
+        <section id="page-dashboard" class="page-view">
+          <div class="stats-row">
+            <div class="stat-card">
+              <span class="stat-label">Aktif Şirket</span>
+              <strong id="statTenantName" class="stat-value">—</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Kritik Stok Ürünleri</span>
+              <strong id="statCriticalCount" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Onay Bekleyen Oturum</span>
+              <strong id="statPendingCount" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Kesilen Siparişler</span>
+              <strong id="statOrderCount" class="stat-value">0</strong>
+            </div>
+          </div>
+
+          <div class="main-grid">
+            <div class="left-col">
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Stok Durumu &amp; Satın Alma Tetikleyici</h2>
+                    <p class="panel-desc">Kritik eşiğe düşen ürünler için 5 uzman ajanı tek tıkla başlatın</p>
+                  </div>
+                  <span class="badge badge-info">Multi-Tenant SQLite</span>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Ürün</th>
+                        <th>Mevcut / Kritik</th>
+                        <th>Hedef</th>
+                        <th>Bütçe Limiti</th>
+                        <th>Aksiyon</th>
+                      </tr>
+                    </thead>
+                    <tbody id="productsBody"></tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section class="panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Human-in-the-Loop (HITL) Yetkili Onay Kapısı</h2>
+                    <p class="panel-desc">Ajanlar burada duraklar; yalnızca yetkili rol onayladığında sipariş açılır</p>
+                  </div>
+                  <span id="hitlStatusBadge" class="badge badge-neutral">Oturum Yok</span>
+                </div>
+                <div id="hitlContainer" class="empty-state">
+                  Yukarıdaki tablodan bir ürün için <strong>"Ajanları Başlat"</strong> butonuna bastığınızda tedarikçi teklifi, sözleşme indirimi ve KDV dökümü burada onayınıza sunulur.
+                </div>
+              </section>
+            </div>
+
+            <aside class="right-col">
+              <section class="panel sticky-panel">
+                <div class="panel-header">
+                  <div>
+                    <h2>Ajan Süre &amp; Adım Çizelgesi</h2>
+                    <p class="panel-desc">Her düğümün milisaniye bazlı canlı kara kutu kaydı</p>
+                  </div>
+                  <span class="badge badge-purple">WorkflowTracer</span>
+                </div>
+
+                <div id="sessionPills" class="session-pills"></div>
+
+                <div id="traceSummaryBox" class="trace-summary hidden">
+                  <div><span>Toplam Süre</span><strong id="traceTotalMs">0 ms</strong></div>
+                  <div><span>En Yavaş Adım</span><strong id="traceSlowest">—</strong></div>
+                  <div><span>Adım / HITL</span><strong id="traceCounts">0 / 0</strong></div>
+                </div>
+
+                <div id="spansContainer" class="spans-list empty-state">
+                  Henüz seçili bir çalışma izi (trace) yok.
+                </div>
+
+                <div class="audit-section">
+                  <h3>Denetim Kaydı (Audit Log)</h3>
+                  <ul id="auditList" class="audit-list">
+                    <li class="muted">Süreç başlatıldığında ajan logları burada görünür.</li>
+                  </ul>
+                </div>
+              </section>
+            </aside>
+          </div>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- SAYFA 2: SİPARİŞLER & LOJİSTİK (/orders)                       -->
+        <!-- ============================================================== -->
+        <section id="page-orders" class="page-view hidden">
+          <div class="stats-row stats-row-3">
+            <div class="stat-card">
+              <span class="stat-label">Toplam Resmi Sipariş</span>
+              <strong id="ordersTotalCount" class="stat-value">0</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Toplam Sipariş Tutarı</span>
+              <strong id="ordersTotalSpend" class="stat-value">0 TRY</strong>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Aktif Tedarikçi Sayısı</span>
+              <strong id="ordersSupplierCount" class="stat-value">0</strong>
+            </div>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Resmi Satın Alma Siparişleri (Logistics Agent)</h2>
+                <p class="panel-desc">Yalnızca HITL onayından geçen ve şirket izolasyonu doğrulanan siparişler</p>
+              </div>
+              <span class="badge badge-success">Onaylı Veritabanı Kayıtları</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Sipariş No</th>
+                    <th>Ürün Kodu</th>
+                    <th>Tedarikçi</th>
+                    <th>Miktar</th>
+                    <th>Genel Toplam</th>
+                    <th>Tahmini Teslim</th>
+                    <th>Oluşturulma</th>
+                    <th>Durum</th>
+                    <th>Resmi Belge</th>
+                  </tr>
+                </thead>
+                <tbody id="ordersBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- SAYFA 3: SÖZLEŞMELER & RAG (/contracts)                        -->
+        <!-- ============================================================== -->
+        <section id="page-contracts" class="page-view hidden">
+          <section class="panel" style="margin-bottom: 20px;">
+            <div class="panel-header">
+              <div>
+                <h2>Hibrit RAG Sözleşme Arama Testi (ChromaDB + BM25 + RRF)</h2>
+                <p class="panel-desc">Süresi dolmuş 2024 sözleşmelerinin ve diğer şirket belgelerinin nasıl elendiğini canlı test edin</p>
+              </div>
+              <span class="badge badge-info">Pre-Filtering Aktif</span>
+            </div>
+
+            <div class="rag-search-bar">
+              <input id="ragQueryInput" type="text" placeholder="Sorgu yazın (ör. toplu alım indirimi veya 50 adet üzeri %25)..." value="toplu alım indirimi" />
+              <label class="toggle-pill">
+                <input id="ragActiveOnly" type="checkbox" checked />
+                <span>Sadece Aktif Sözleşmeler</span>
+              </label>
+              <button id="ragSearchBtn" class="btn btn-primary" type="button">RAG ile Ara</button>
+            </div>
+
+            <div class="quick-queries">
+              <span class="muted">Hazır Jüri Testleri:</span>
+              <button class="chip-btn" type="button" data-q="toplu alım indirimi">Anlamsal: "toplu alım indirimi"</button>
+              <button class="chip-btn" type="button" data-q="MCU-32">Tam Kod (BM25): "MCU-32"</button>
+              <button class="chip-btn" type="button" data-q="50 adet üzeri %25 kampanya indirimi">2024 Tuzağı: "%25 kampanya"</button>
+              <button class="chip-btn" type="button" data-q="%35 özel indirim Medikal Sensör Kartı">Cross-Tenant Tuzağı: "Medikal %35"</button>
+            </div>
+
+            <div id="ragResultsContainer" class="rag-results"></div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Şirkete Ait Sözleşme Arşivi</h2>
+                <p class="panel-desc">Madde bazlı (Structure-Aware) indekslenmiş belgeler</p>
+              </div>
+              <span id="contractsCountBadge" class="badge badge-neutral">0 Sözleşme</span>
+            </div>
+            <div id="contractsGrid" class="contracts-grid"></div>
+          </section>
+        </section>
+
+        <!-- ============================================================== -->
+        <!-- SAYFA 4: GÜVENLİK & EVAL KARNESİ (/eval)                       -->
+        <!-- ============================================================== -->
+        <section id="page-eval" class="page-view hidden">
+          <section class="panel" style="margin-bottom: 20px;">
+            <div class="panel-header">
+              <div>
+                <h2>Otomatik Değerlendirme Karnesi (Golden Eval Suite)</h2>
+                <p class="panel-desc">RAG doğruluğu, halüsinasyon engeli, finansal matematik, Multi-Tenant ve iş akışı metrikleri</p>
+              </div>
+              <button id="runEvalBtn" class="btn btn-primary" type="button">Eval Sınavını Çalıştır</button>
+            </div>
+
+            <div id="evalMetricsGrid" class="eval-metrics-grid"></div>
+
+            <div class="table-wrap" style="margin-top: 16px;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Kod</th>
+                    <th>Kategori</th>
+                    <th>Senaryo</th>
+                    <th>Sonuç</th>
+                    <th>Süre</th>
+                    <th>Detay</th>
+                  </tr>
+                </thead>
+                <tbody id="evalCasesBody">
+                  <tr><td colspan="6" class="muted">Canlı metrikleri görmek için "Eval Sınavını Çalıştır" butonuna basın.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>RBAC Rol Yetki Matrisi</h2>
+                <p class="panel-desc">Şirket içi rollerin izin sınırları (kod seviyesinde PermissionError korumalı)</p>
+              </div>
+              <span class="badge badge-purple">Defense-in-Depth</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Rol</th>
+                    <th>Görüntüleme (view)</th>
+                    <th>Süreç Başlatma (start_workflow)</th>
+                    <th>Sipariş Onay/Red (approve_order)</th>
+                    <th>Şirket Yönetimi (manage_tenant)</th>
+                  </tr>
+                </thead>
+                <tbody id="rbacMatrixBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- GİRİŞ EKRANI (LOGIN OVERLAY) -->
+  <div id="loginOverlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="login-left">
+        <div class="sidebar-brand" style="border:none; padding:0; margin-bottom:16px;">
+          <div class="brand-logo">P</div>
+          <div>
+            <div class="brand-name">ProcureAI SaaS</div>
+            <div class="brand-tag">Rol Tabanlı Güvenli Giriş (RBAC)</div>
+          </div>
+        </div>
+        <p class="muted" style="font-size:13px; margin:0 0 16px;">
+          Normal kullanıcılar yalnızca kendi rolüyle işlem yapar. <strong>Admin</strong> ile giriş yaptığınızda jüri sunumu için roller arasında geçiş yapabilirsiniz.
+        </p>
+        <form id="loginForm" class="login-form">
+          <label class="control-group">
+            <span>Kullanıcı Adı</span>
+            <input id="loginUsername" type="text" placeholder="ör. alpha_admin veya alpha_operator" required />
+          </label>
+          <label class="control-group">
+            <span>Şifre (Demo: 1234)</span>
+            <input id="loginPassword" type="password" placeholder="1234" required />
+          </label>
+          <div id="loginError" class="alert error hidden" style="margin:0;"></div>
+          <button class="btn btn-primary" type="submit">Giriş Yap</button>
+        </form>
+      </div>
+      <div class="login-right">
+        <h3>Tek Tıkla Demo Hesapları</h3>
+        <p class="muted" style="font-size:12px; margin:0 0 12px;">Jüri sunumu için hazır hesaplardan birini seçin:</p>
+        <div id="demoAccountsGrid" class="demo-accounts-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SÖZLEŞME TAM METİN MODALI -->
+  <div id="contractModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="modalContractTitle">Sözleşme Detayı</h2>
+          <p id="modalContractMeta" class="panel-desc"></p>
+        </div>
+        <div class="modal-actions">
+          <a id="modalDownloadBtn" class="btn btn-secondary" href="#" download>İndir (.md)</a>
+          <button id="modalCloseBtn" class="btn btn-ghost" type="button">Kapat ✕</button>
+        </div>
+      </div>
+      <div id="modalContractBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

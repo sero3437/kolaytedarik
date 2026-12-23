@@ -1,0 +1,12 @@
+.venv/
+.env
+data/*.db
+data/*.db-journal
+data/chroma_db/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
