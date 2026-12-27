@@ -41,9 +41,21 @@ def _make_app(tmp_path: Path, demo_mode: bool = True):
     )
 
 
+_DEMO_EMAIL_MAP = {
+    "alpha_admin": "alpha.admin@example.com",
+    "alpha_approver": "alpha.approver@example.com",
+    "alpha_operator": "alpha.operator@example.com",
+    "alpha_viewer": "alpha.viewer@example.com",
+    "beta_admin": "beta.admin@example.com",
+    "beta_approver": "beta.approver@example.com",
+    "beta_operator": "beta.operator@example.com",
+}
+
+
 def _login_headers(client: TestClient, username: str, password: str = "1234") -> dict[str, str]:
-    """Verilen kullanıcıyla giriş yapıp Authorization Bearer başlığını döndürür."""
-    res = client.post("/api/auth/login", json={"username": username, "password": password})
+    """Verilen demo kullanıcıyla e-posta üzerinden giriş yapıp Bearer başlığını döndürür."""
+    email = _DEMO_EMAIL_MAP.get(username, username)
+    res = client.post("/api/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     token = res.json()["token"]
     return {"Authorization": f"Bearer {token}"}

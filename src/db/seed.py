@@ -23,6 +23,16 @@ def seed_database(repo: SQLiteRepository) -> None:
     conn = repo._connect()
     try:
         with conn:
+            # Demo şirket kayıtlarını tenants tablosuna idempotent ekle (siparişlere dokunma)
+            now_iso = today.isoformat()
+            conn.executemany(
+                "INSERT OR IGNORE INTO tenants (tenant_id, name, created_at) VALUES (?, ?, ?)",
+                [
+                    ("tenant_alpha", "Alpha Endüstriyel Elektronik A.Ş.", now_iso),
+                    ("tenant_beta", "Beta Medikal Cihazlar Ltd.", now_iso),
+                ],
+            )
+
             # Tekrar çalıştırıldığında çakışma olmaması için örnek şirket verilerini temizle
             for table in ("stock_movements", "supplier_quotes", "suppliers", "products", "purchase_orders"):
                 conn.execute(
@@ -124,6 +134,43 @@ def seed_database(repo: SQLiteRepository) -> None:
             )
     finally:
         repo._close_if_needed(conn)
+
+
+def ensure_demo_users(repo: SQLiteRepository) -> int:
+    """
+    Yalnızca DEMO_MODE=true iken rezerve @example.com demo hesaplarını SQLite'a ekler.
+    Demo hesaplar 10 karakter parola politikasından muaftır (Kural E).
+    """
+    repo.init_schema()
+    if repo.get_tenant("tenant_alpha") is None:
+        repo.create_tenant("tenant_alpha", "Alpha Endüstriyel Elektronik A.Ş.")
+    if repo.get_tenant("tenant_beta") is None:
+        repo.create_tenant("tenant_beta", "Beta Medikal Cihazlar Ltd.")
+
+    demo_specs = [
+        ("usr_demo_alpha_admin", "alpha.admin@example.com", "Selin Admin", "tenant_alpha", "admin"),
+        ("usr_demo_alpha_approver", "alpha.approver@example.com", "Ahmet Müdür", "tenant_alpha", "approver"),
+        ("usr_demo_alpha_operator", "alpha.operator@example.com", "Ece Operatör", "tenant_alpha", "operator"),
+        ("usr_demo_alpha_viewer", "alpha.viewer@example.com", "Ali İzleyici", "tenant_alpha", "viewer"),
+        ("usr_demo_beta_admin", "beta.admin@example.com", "Burak Beta Admin", "tenant_beta", "admin"),
+        ("usr_demo_beta_approver", "beta.approver@example.com", "Deniz Beta Müdür", "tenant_beta", "approver"),
+        ("usr_demo_beta_operator", "beta.operator@example.com", "Mert Beta Operatör", "tenant_beta", "operator"),
+    ]
+    created = 0
+    for uid, email, display_name, tid, role in demo_specs:
+        if repo.get_user_by_email(email) is None:
+            repo.create_user(
+                tenant_id=tid,
+                email=email,
+                display_name=display_name,
+                role=role,
+                password_plain="1234",
+                must_change_password=False,
+                is_demo=True,
+                user_id=uid,
+            )
+            created += 1
+    return created
 
 
 def seed_database_if_empty(repo: SQLiteRepository) -> bool:

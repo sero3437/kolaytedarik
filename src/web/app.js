@@ -20,6 +20,11 @@ const ROUTES = {
     title: "Güvenlik & Eval Karnesi",
     subtitle: "Otonom değerlendirme metrikleri ve RBAC rol izin matrisi",
   },
+  "/users": {
+    id: "page-users",
+    title: "Kullanıcı Yönetimi",
+    subtitle: "Şirket kullanıcılarını ekleme, rol güncelleme, pasife alma ve şifre sıfırlama",
+  },
 };
 
 const ROLE_DEFAULT_NAMES = {
@@ -38,6 +43,7 @@ const state = {
   tenantId: "tenant_alpha",
   role: "operator",
   userName: "Ece Operatör",
+  mustChangePassword: false,
   useLiveLlm: false,
   geminiConfigured: false,
   activeThreadId: null,
@@ -114,6 +120,24 @@ const els = {
   poModalCloseBtn: document.getElementById("poModalCloseBtn"),
   poModalTitle: document.getElementById("poModalTitle"),
   poDocFrame: document.getElementById("poDocFrame"),
+  forcePasswordOverlay: document.getElementById("forcePasswordOverlay"),
+  forcePasswordForm: document.getElementById("forcePasswordForm"),
+  forceCurrentPassword: document.getElementById("forceCurrentPassword"),
+  forceNewPassword: document.getElementById("forceNewPassword"),
+  forceConfirmPassword: document.getElementById("forceConfirmPassword"),
+  forcePasswordError: document.getElementById("forcePasswordError"),
+  forcePasswordLogoutBtn: document.getElementById("forcePasswordLogoutBtn"),
+  createUserForm: document.getElementById("createUserForm"),
+  newUserEmail: document.getElementById("newUserEmail"),
+  newUserDisplayName: document.getElementById("newUserDisplayName"),
+  newUserRole: document.getElementById("newUserRole"),
+  usersTableBody: document.getElementById("usersTableBody"),
+  refreshUsersBtn: document.getElementById("refreshUsersBtn"),
+  tempPasswordBox: document.getElementById("tempPasswordBox"),
+  tempPasswordTitle: document.getElementById("tempPasswordTitle"),
+  tempPasswordEmail: document.getElementById("tempPasswordEmail"),
+  tempPasswordValue: document.getElementById("tempPasswordValue"),
+  tempPasswordDismissBtn: document.getElementById("tempPasswordDismissBtn"),
 };
 
 function escapeHtml(value) {
@@ -167,9 +191,16 @@ function updateSidebarIdentity() {
   els.sidebarRole.textContent = state.role;
 
   const canDemoSwitch = state.demoMode && state.baseRole === "admin";
+  const isAdmin = state.role === "admin";
   els.adminControls.classList.toggle("hidden", !canDemoSwitch);
   els.lockedUserBadge.classList.toggle("hidden", canDemoSwitch);
   els.resetDemoBtn.classList.toggle("hidden", !canDemoSwitch);
+
+  // Admin'e özel menü öğelerini diğer rollerden gizle
+  const evalNav = document.querySelector('.nav-item[data-route="/eval"]');
+  const usersNav = document.querySelector('.nav-item[data-route="/users"]');
+  if (evalNav) evalNav.classList.toggle("hidden", !isAdmin);
+  if (usersNav) usersNav.classList.toggle("hidden", !isAdmin);
 
   if (canDemoSwitch) {
     els.tenantSelect.value = state.tenantId;
@@ -208,9 +239,13 @@ function applyAuthSession(sessionData) {
   state.tenantId = sessionData.active_tenant_id;
   state.role = sessionData.active_role;
   state.userName = sessionData.active_user_name;
+  state.mustChangePassword = Boolean(sessionData.must_change_password);
   localStorage.setItem("procureai_token", sessionData.token);
   localStorage.setItem("procureai_session", JSON.stringify(sessionData));
   els.loginOverlay.classList.add("hidden");
+  if (els.forcePasswordOverlay) {
+    els.forcePasswordOverlay.classList.toggle("hidden", !state.mustChangePassword);
+  }
   updateSidebarIdentity();
 }
 
@@ -218,9 +253,157 @@ function clearAuthSession() {
   state.token = null;
   state.baseRole = null;
   state.baseTenantId = null;
+  state.mustChangePassword = false;
   localStorage.removeItem("procureai_token");
   localStorage.removeItem("procureai_session");
+  hideTempPasswordBox();
+  if (els.usersTableBody) {
+    els.usersTableBody.innerHTML = "";
+  }
+  if (els.forcePasswordOverlay) {
+    els.forcePasswordOverlay.classList.add("hidden");
+  }
   els.loginOverlay.classList.remove("hidden");
+  if (state.route === "/users" || state.route === "/eval") {
+    state.route = "/";
+    if (window.location.pathname !== "/") {
+      window.history.pushState({}, "", "/");
+    }
+    const meta = ROUTES["/"];
+    els.pageTitle.textContent = meta.title;
+    els.pageSubtitle.textContent = meta.subtitle;
+    document.querySelectorAll(".page-view").forEach((el) => el.classList.add("hidden"));
+    document.getElementById(meta.id).classList.remove("hidden");
+    document.querySelectorAll(".nav-item").forEach((link) => {
+      link.classList.toggle("active", link.dataset.route === "/");
+    });
+  }
+}
+
+function showTempPasswordBox(title, email, tempPassword) {
+  els.tempPasswordTitle.textContent = title;
+  els.tempPasswordEmail.textContent = email;
+  els.tempPasswordValue.textContent = tempPassword;
+  els.tempPasswordBox.classList.remove("hidden");
+}
+
+function hideTempPasswordBox() {
+  if (!els.tempPasswordBox) return;
+  els.tempPasswordValue.textContent = "";
+  els.tempPasswordEmail.textContent = "";
+  els.tempPasswordBox.classList.add("hidden");
+}
+
+async function loadUsers() {
+  if (!state.token || state.role !== "admin") return;
+  els.usersTableBody.innerHTML = `<tr><td colspan="6" class="muted">Yükleniyor...</td></tr>`;
+  try {
+    const data = await apiRequest("/api/users");
+    const users = data.users || [];
+    if (!users.length) {
+      els.usersTableBody.innerHTML = `<tr><td colspan="6" class="muted">Kayıtlı kullanıcı bulunamadı.</td></tr>`;
+      return;
+    }
+    const roleOptions = [
+      ["viewer", "İzleyici (viewer)"],
+      ["operator", "Operatör (operator)"],
+      ["approver", "Onay Yetkilisi (approver)"],
+      ["admin", "Yönetici (admin)"],
+    ];
+    els.usersTableBody.innerHTML = users
+      .map((u) => {
+        const typeBadge = u.is_demo
+          ? `<span class="badge badge-warning">Demo</span>`
+          : `<span class="badge badge-info">Gerçek</span>`;
+        const statusParts = [
+          u.is_active
+            ? `<span class="badge badge-success">Aktif</span>`
+            : `<span class="badge badge-danger">Pasif</span>`,
+        ];
+        if (u.must_change_password) {
+          statusParts.push(`<span class="badge badge-warning">Şifre Değişmeli</span>`);
+        }
+        const opts = roleOptions
+          .map(
+            ([val, label]) =>
+              `<option value="${val}" ${u.role === val ? "selected" : ""}>${label}</option>`
+          )
+          .join("");
+        const toggleLabel = u.is_active ? "Pasife Al" : "Aktifleştir";
+        const toggleClass = u.is_active ? "btn-danger" : "btn-success";
+        return `
+          <tr>
+            <td><strong>${escapeHtml(u.display_name)}</strong></td>
+            <td>${escapeHtml(u.email)}</td>
+            <td>${typeBadge}</td>
+            <td>${statusParts.join(" ")}</td>
+            <td>
+              <select class="user-role-select" data-uid="${escapeHtml(u.user_id)}">${opts}</select>
+            </td>
+            <td style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button class="btn ${toggleClass} user-toggle-btn" type="button" data-uid="${escapeHtml(u.user_id)}" data-active="${u.is_active ? "1" : "0"}">${toggleLabel}</button>
+              <button class="btn btn-secondary user-reset-btn" type="button" data-uid="${escapeHtml(u.user_id)}" data-email="${escapeHtml(u.email)}">Şifre Sıfırla</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    els.usersTableBody.querySelectorAll(".user-role-select").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        clearAlert();
+        try {
+          await apiRequest(`/api/users/${encodeURIComponent(sel.dataset.uid)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ role: sel.value }),
+          });
+          showAlert("Kullanıcı rolü güncellendi; aktif oturumları kapatıldı.", "success");
+          await loadUsers();
+        } catch (err) {
+          showAlert(err.message, "error");
+          await loadUsers();
+        }
+      });
+    });
+
+    els.usersTableBody.querySelectorAll(".user-toggle-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        clearAlert();
+        const nextActive = btn.dataset.active !== "1";
+        try {
+          await apiRequest(`/api/users/${encodeURIComponent(btn.dataset.uid)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ is_active: nextActive }),
+          });
+          showAlert(
+            nextActive ? "Kullanıcı aktifleştirildi." : "Kullanıcı pasife alındı; aktif oturumları kapatıldı.",
+            "success"
+          );
+          await loadUsers();
+        } catch (err) {
+          showAlert(err.message, "error");
+        }
+      });
+    });
+
+    els.usersTableBody.querySelectorAll(".user-reset-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        clearAlert();
+        try {
+          const res = await apiRequest(
+            `/api/users/${encodeURIComponent(btn.dataset.uid)}/reset-password`,
+            { method: "POST" }
+          );
+          showTempPasswordBox("Şifre sıfırlandı", res.user.email, res.temporary_password);
+          await loadUsers();
+        } catch (err) {
+          showAlert(err.message, "error");
+        }
+      });
+    });
+  } catch (err) {
+    els.usersTableBody.innerHTML = `<tr><td colspan="6" class="muted">${escapeHtml(err.message)}</td></tr>`;
+    showAlert(err.message, "error");
+  }
 }
 
 async function initHealthAndDemoMode() {
@@ -243,7 +426,7 @@ async function loadDemoAccounts() {
   els.demoAccountsGrid.innerHTML = data.accounts
     .map(
       (acc) => `
-      <button class="demo-account-btn" type="button" data-user="${escapeHtml(acc.username)}">
+      <button class="demo-account-btn" type="button" data-user="${escapeHtml(acc.email)}">
         <strong>${escapeHtml(acc.user_name)}</strong>
         <span>${escapeHtml(acc.tenant_id)}</span> • ${statusBadgeHtml(acc.role === "admin" ? "completed" : acc.role === "approver" ? "awaiting_approval" : "active").replace(/>[^<]+</, `>${escapeHtml(acc.role)}<`)}
       </button>
@@ -256,13 +439,13 @@ async function loadDemoAccounts() {
   });
 }
 
-async function performLogin(username, password, quickLogin = false) {
+async function performLogin(email, password, quickLogin = false) {
   els.loginError.classList.add("hidden");
   try {
     const res = await fetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password, quick_login: quickLogin }),
+      body: JSON.stringify({ email, password, quick_login: quickLogin }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -271,8 +454,11 @@ async function performLogin(username, password, quickLogin = false) {
     state.activeThreadId = null;
     applyAuthSession(data);
     clearAlert();
+    if (state.mustChangePassword) {
+      return;
+    }
+    navigateTo(state.route, true);
     await loadDashboard();
-    if (state.route === "/contracts") await loadContracts();
   } catch (err) {
     els.loginError.textContent = err.message;
     els.loginError.classList.remove("hidden");
@@ -298,7 +484,14 @@ async function adminImpersonate(targetRole, targetTenantId = null) {
 }
 
 function navigateTo(route, push = true) {
-  const target = ROUTES[route] ? route : "/";
+  let target = ROUTES[route] ? route : "/";
+  // Admin dışı kullanıcılar /eval ve /users sayfalarına erişemez
+  if (state.token && state.role !== "admin" && (target === "/users" || target === "/eval")) {
+    target = "/";
+    if (window.location.pathname !== "/") {
+      window.history.replaceState({}, "", "/");
+    }
+  }
   state.route = target;
   if (push && window.location.pathname !== target) {
     window.history.pushState({}, "", target);
@@ -315,10 +508,13 @@ function navigateTo(route, push = true) {
     link.classList.toggle("active", link.dataset.route === target);
   });
 
+  if (state.mustChangePassword) return;
   if (target === "/contracts") {
     loadContracts().catch((e) => showAlert(e.message, "error"));
-  } else if (target === "/eval" && !state.evalLoaded) {
+  } else if (target === "/eval" && !state.evalLoaded && state.role === "admin") {
     runEvalSuiteUi().catch((e) => showAlert(e.message, "error"));
+  } else if (target === "/users" && state.role === "admin") {
+    loadUsers().catch((e) => showAlert(e.message, "error"));
   }
 }
 
@@ -999,6 +1195,81 @@ els.modalCloseBtn.addEventListener("click", closeContractModal);
 els.modalBackdrop.addEventListener("click", closeContractModal);
 els.poModalCloseBtn.addEventListener("click", closePoModal);
 els.poModalBackdrop.addEventListener("click", closePoModal);
+
+if (els.tempPasswordDismissBtn) {
+  els.tempPasswordDismissBtn.addEventListener("click", hideTempPasswordBox);
+}
+
+if (els.refreshUsersBtn) {
+  els.refreshUsersBtn.addEventListener("click", () => {
+    clearAlert();
+    loadUsers();
+  });
+}
+
+if (els.createUserForm) {
+  els.createUserForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    clearAlert();
+    try {
+      const res = await apiRequest("/api/users", {
+        method: "POST",
+        body: JSON.stringify({
+          email: els.newUserEmail.value.trim(),
+          display_name: els.newUserDisplayName.value.trim(),
+          role: els.newUserRole.value,
+        }),
+      });
+      els.createUserForm.reset();
+      showTempPasswordBox("Yeni kullanıcı oluşturuldu", res.user.email, res.temporary_password);
+      await loadUsers();
+    } catch (err) {
+      showAlert(err.message, "error");
+    }
+  });
+}
+
+if (els.forcePasswordLogoutBtn) {
+  els.forcePasswordLogoutBtn.addEventListener("click", async () => {
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST" });
+    } catch (_) {}
+    clearAuthSession();
+  });
+}
+
+if (els.forcePasswordForm) {
+  els.forcePasswordForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    els.forcePasswordError.classList.add("hidden");
+    const curPw = els.forceCurrentPassword.value;
+    const newPw = els.forceNewPassword.value;
+    const confPw = els.forceConfirmPassword.value;
+    if (newPw !== confPw) {
+      els.forcePasswordError.textContent = "Yeni şifreler birbiriyle eşleşmiyor.";
+      els.forcePasswordError.classList.remove("hidden");
+      return;
+    }
+    try {
+      await apiRequest("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      els.forcePasswordForm.reset();
+      state.mustChangePassword = false;
+      const saved = JSON.parse(localStorage.getItem("procureai_session") || "{}");
+      saved.must_change_password = false;
+      localStorage.setItem("procureai_session", JSON.stringify(saved));
+      els.forcePasswordOverlay.classList.add("hidden");
+      showAlert("Şifreniz başarıyla güncellendi.", "success");
+      navigateTo(state.route, true);
+      await loadDashboard();
+    } catch (err) {
+      els.forcePasswordError.textContent = err.message;
+      els.forcePasswordError.classList.remove("hidden");
+    }
+  });
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeContractModal();
@@ -1015,7 +1286,15 @@ const savedSession = localStorage.getItem("procureai_session");
 if (state.token && savedSession) {
   try {
     applyAuthSession(JSON.parse(savedSession));
-    loadDashboard().catch(() => clearAuthSession());
+    if (!state.mustChangePassword) {
+      loadDashboard()
+        .then(() => {
+          if (state.route === "/users" && state.role === "admin") return loadUsers();
+          if (state.route === "/contracts") return loadContracts();
+          return null;
+        })
+        .catch(() => clearAuthSession());
+    }
   } catch (_) {
     clearAuthSession();
   }

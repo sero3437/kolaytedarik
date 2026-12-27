@@ -32,8 +32,20 @@ from src.schemas import ContractClause, InventoryAnalysis, SupplierQuote, create
 from src.tools import create_supplier_tools
 
 
+_DEMO_EMAIL_MAP = {
+    "alpha_admin": "alpha.admin@example.com",
+    "alpha_approver": "alpha.approver@example.com",
+    "alpha_operator": "alpha.operator@example.com",
+    "alpha_viewer": "alpha.viewer@example.com",
+    "beta_admin": "beta.admin@example.com",
+    "beta_approver": "beta.approver@example.com",
+    "beta_operator": "beta.operator@example.com",
+}
+
+
 def _login(client: TestClient, username: str, password: str = "1234") -> dict[str, str]:
-    res = client.post("/api/auth/login", json={"username": username, "password": password})
+    email = _DEMO_EMAIL_MAP.get(username, username)
+    res = client.post("/api/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     return {"Authorization": f"Bearer {res.json()['token']}"}
 
@@ -78,30 +90,36 @@ def test_all_protected_endpoints_return_401_without_or_with_invalid_token(
 # ------------------------------------------------------------------------------
 def test_session_expiry_rate_limit_and_uniform_login_errors() -> None:
     app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    app.state.runtime.repo.create_user("tenant_alpha", "op@real.test", "Real Op", "operator", "RealOpPass1234!", False, False)
     client = TestClient(app)
 
     # Bilinmeyen kullanıcı ve yanlış şifre aynı mesajı dönmeli, ipucu içermemeli
-    r_unknown = client.post("/api/auth/login", json={"username": "olmayan_user", "password": "abc"})
-    r_wrong = client.post("/api/auth/login", json={"username": "alpha_operator", "password": "wrong"})
+    r_unknown = client.post("/api/auth/login", json={"email": "olmayan@real.test", "password": "abc"})
+    r_wrong = client.post("/api/auth/login", json={"email": "op@real.test", "password": "wrong"})
     assert r_unknown.status_code == 401
     assert r_wrong.status_code == 401
     assert r_unknown.json()["detail"] == r_wrong.json()["detail"]
-    assert "1234" not in r_wrong.json()["detail"]
+    assert "RealOpPass1234!" not in r_wrong.json()["detail"]
 
-    # 3 başarısız deneme daha -> toplam 5 denemeden sonra 6. denemede 429 Too Many Requests
-    for _ in range(3):
-        client.post("/api/auth/login", json={"username": "alpha_operator", "password": "wrong"})
-    r_rate = client.post("/api/auth/login", json={"username": "alpha_operator", "password": "1234"})
+    # 4 başarısız deneme daha -> op@real.test için toplam 5 denemeden sonra 6. denemede 429
+    for _ in range(4):
+        client.post("/api/auth/login", json={"email": "op@real.test", "password": "wrong"})
+    r_rate = client.post("/api/auth/login", json={"email": "op@real.test", "password": "RealOpPass1234!"})
     assert r_rate.status_code == 429
 
     # Süresi dolmuş oturum 401 dönmeli
     app2 = create_app(
         db_path=":memory:", chroma_persist_dir=None, demo_mode=False, session_ttl_seconds=60
     )
+    app2.state.runtime.repo.create_user("tenant_alpha", "view@real.test", "Real View", "viewer", "RealViewPass123!", False, False)
     client2 = TestClient(app2)
-    h = _login(client2, "alpha_viewer")
+    h = _login(client2, "view@real.test", "RealViewPass123!")
     tok = h["Authorization"].split(" ", 1)[1]
-    app2.state.runtime.auth_sessions[tok]["expires_at"] = 0.0
+    from src.security.auth_utils import hash_session_token
+    tok_hash = hash_session_token(tok)
+    conn = app2.state.runtime.repo._connect()
+    with conn:
+        conn.execute("UPDATE auth_sessions SET expires_at = 0.0 WHERE token_hash = ?", (tok_hash,))
     assert client2.get("/api/tenants/tenant_alpha/dashboard", headers=h).status_code == 401
 
 
@@ -110,6 +128,9 @@ def test_session_expiry_rate_limit_and_uniform_login_errors() -> None:
 # ------------------------------------------------------------------------------
 def test_demo_mode_restrictions_security_headers_and_input_bounds() -> None:
     prod_app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    prod_repo = prod_app.state.runtime.repo
+    prod_repo.create_user("tenant_alpha", "admin@real.test", "Real Admin", "admin", "RealAdminPass123!", False, False)
+    prod_repo.create_user("tenant_alpha", "op@real.test", "Real Op", "operator", "RealOpPass1234!", False, False)
     prod_client = TestClient(prod_app)
 
     # Docs kapalı, demo hesaplar kapalı, quick_login kapalı
@@ -118,11 +139,11 @@ def test_demo_mode_restrictions_security_headers_and_input_bounds() -> None:
     assert prod_client.get("/openapi.json").status_code == 404
     assert prod_client.get("/api/auth/accounts").status_code == 403
     assert (
-        prod_client.post("/api/auth/login", json={"username": "alpha_admin", "quick_login": True}).status_code
+        prod_client.post("/api/auth/login", json={"email": "alpha.admin@example.com", "quick_login": True}).status_code
         == 403
     )
 
-    admin_h = _login(prod_client, "alpha_admin")
+    admin_h = _login(prod_client, "admin@real.test", "RealAdminPass123!")
     assert prod_client.post("/api/demo/reset", headers=admin_h).status_code == 403
     assert (
         prod_client.post("/api/auth/impersonate", headers=admin_h, json={"target_role": "operator"}).status_code
@@ -141,7 +162,7 @@ def test_demo_mode_restrictions_security_headers_and_input_bounds() -> None:
     assert "javascript" in js_res.headers["content-type"].lower()
 
     # Çok büyük stok miktarı 500 değil 422 dönmeli
-    op_h = _login(prod_client, "alpha_operator")
+    op_h = _login(prod_client, "op@real.test", "RealOpPass1234!")
     bad_qty = prod_client.post(
         "/api/tenants/tenant_alpha/products/PRD-001/consume",
         headers=op_h,
@@ -154,7 +175,7 @@ def test_demo_mode_restrictions_security_headers_and_input_bounds() -> None:
     demo_client = TestClient(demo_app)
     assert demo_client.get("/docs").status_code == 200
     assert demo_client.get("/api/auth/accounts").status_code == 200
-    q_login = demo_client.post("/api/auth/login", json={"username": "alpha_admin", "quick_login": True})
+    q_login = demo_client.post("/api/auth/login", json={"email": "alpha.admin@example.com", "quick_login": True})
     assert q_login.status_code == 200
     demo_admin_h = {"Authorization": f"Bearer {q_login.json()['token']}"}
     assert (
@@ -171,10 +192,12 @@ def test_demo_mode_restrictions_security_headers_and_input_bounds() -> None:
 # ------------------------------------------------------------------------------
 def test_concurrent_approvals_create_exactly_one_order() -> None:
     app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    app.state.runtime.repo.create_user("tenant_alpha", "op@race.test", "Race Op", "operator", "RaceOpPass1234!", False, False)
+    app.state.runtime.repo.create_user("tenant_alpha", "appr@race.test", "Race Appr", "approver", "RaceApprPass123!", False, False)
     client = TestClient(app)
 
-    op_h = _login(client, "alpha_operator")
-    app_h = _login(client, "alpha_approver")
+    op_h = _login(client, "op@race.test", "RaceOpPass1234!")
+    app_h = _login(client, "appr@race.test", "RaceApprPass123!")
 
     start_res = client.post("/api/workflows/start", headers=op_h, json={"product_id": "PRD-001"})
     assert start_res.status_code == 200
@@ -201,9 +224,11 @@ def test_concurrent_approvals_create_exactly_one_order() -> None:
 # ------------------------------------------------------------------------------
 def test_xss_payloads_are_escaped_in_po_document_and_frontend() -> None:
     app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    app.state.runtime.repo.create_user("tenant_alpha", "op@xss.test", "XSS Op", "operator", "XssOpPass12345!", False, False)
+    app.state.runtime.repo.create_user("tenant_alpha", "appr@xss.test", "XSS Appr", "approver", "XssApprPass123!", False, False)
     client = TestClient(app)
-    op_h = _login(client, "alpha_operator")
-    app_h = _login(client, "alpha_approver")
+    op_h = _login(client, "op@xss.test", "XssOpPass12345!")
+    app_h = _login(client, "appr@xss.test", "XssApprPass123!")
 
     # Ürün adını XSS yüküyle güncelle
     conn = app.state.runtime.repo._connect()
@@ -343,9 +368,11 @@ def test_orders_survive_restart_open_orders_prevent_reorder_and_goods_received(
 
     # 1. Uygulama oturumu: sipariş kes
     app1 = create_app(db_path=db_file, chroma_persist_dir=None, demo_mode=False)
+    app1.state.runtime.repo.create_user("tenant_alpha", "op@persist.test", "Persist Op", "operator", "PersistOpPass12!", False, False)
+    app1.state.runtime.repo.create_user("tenant_alpha", "appr@persist.test", "Persist Appr", "approver", "PersistApprPass1!", False, False)
     c1 = TestClient(app1)
-    op_h1 = _login(c1, "alpha_operator")
-    app_h1 = _login(c1, "alpha_approver")
+    op_h1 = _login(c1, "op@persist.test", "PersistOpPass12!")
+    app_h1 = _login(c1, "appr@persist.test", "PersistApprPass1!")
 
     st1 = c1.post("/api/workflows/start", headers=op_h1, json={"product_id": "PRD-001"})
     tid1 = st1.json()["thread_id"]
@@ -355,7 +382,7 @@ def test_orders_survive_restart_open_orders_prevent_reorder_and_goods_received(
     # 2. Uygulama yeniden başlatılıyor (aynı db_file): sipariş hâlâ durmalı!
     app2 = create_app(db_path=db_file, chroma_persist_dir=None, demo_mode=False)
     c2 = TestClient(app2)
-    op_h2 = _login(c2, "alpha_operator")
+    op_h2 = _login(c2, "op@persist.test", "PersistOpPass12!")
 
     dash = c2.get("/api/tenants/tenant_alpha/dashboard", headers=op_h2)
     assert len(dash.json()["orders"]) == 1

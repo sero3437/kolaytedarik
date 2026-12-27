@@ -23,6 +23,13 @@ from pathlib import Path
 from typing import Optional
 
 from src.schemas.models import LogisticsOrder, Product, StockMovement, SupplierQuote
+from src.security.auth_utils import (
+    VALID_ROLES,
+    hash_password,
+    hash_session_token,
+    normalize_and_validate_email,
+    validate_password_policy,
+)
 
 
 def _require_tenant_id(tenant_id: str) -> str:
@@ -207,8 +214,455 @@ class SQLiteRepository(ProcurementRepository):
                     WHERE thread_id IS NOT NULL
                     """
                 )
+                # 6. Şirketler (Tenants) Tablosu — sabit TENANT_CATALOG yerine tek gerçek kaynak
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS tenants (
+                        tenant_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+
+                    -- 7. Kullanıcılar Tablosu (e-posta sistem genelinde büyük/küçük harf duyarsız benzersiz)
+                    CREATE TABLE IF NOT EXISTS users (
+                        user_id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                        display_name TEXT NOT NULL,
+                        tenant_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        must_change_password INTEGER NOT NULL DEFAULT 0,
+                        is_demo INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id)
+                    );
+
+                    -- 8. Oturumlar Tablosu (yalnızca SHA-256 token özeti saklanır)
+                    CREATE TABLE IF NOT EXISTS auth_sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        base_tenant_id TEXT NOT NULL,
+                        active_tenant_id TEXT NOT NULL,
+                        active_user_name TEXT NOT NULL,
+                        active_role TEXT NOT NULL,
+                        is_demo INTEGER NOT NULL DEFAULT 0,
+                        expires_at REAL NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (user_id) REFERENCES users(user_id)
+                    );
+                    """
+                )
         finally:
             self._close_if_needed(conn)
+
+    # ------------------------------------------------------------------
+    # ŞİRKET (TENANT), KULLANICI (USER) VE OTURUM (AUTH SESSION) METODLARI
+    # ------------------------------------------------------------------
+    def create_tenant(self, tenant_id: str, name: str) -> dict:
+        """Yeni bir şirket (tenant) kaydı oluşturur; zaten varsa mevcut kaydı döndürür."""
+        tid = _require_tenant_id(tenant_id)
+        cleaned_name = (name or "").strip()
+        if not cleaned_name:
+            raise ValueError("Şirket adı boş olamaz.")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO tenants (tenant_id, name, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (tid, cleaned_name, now),
+                    )
+                row = conn.execute(
+                    "SELECT tenant_id, name, created_at FROM tenants WHERE tenant_id = ?",
+                    (tid,),
+                ).fetchone()
+                return dict(row)
+            finally:
+                self._close_if_needed(conn)
+
+    def get_tenant(self, tenant_id: str) -> Optional[dict]:
+        """Şirket kaydını döndürür; bulunamazsa None."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT tenant_id, name, created_at FROM tenants WHERE tenant_id = ?",
+                    (tid,),
+                ).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                self._close_if_needed(conn)
+
+    def list_tenants(self) -> list[dict]:
+        """Kayıtlı tüm şirketleri alfabetik olarak listeler."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT tenant_id, name, created_at FROM tenants ORDER BY tenant_id ASC"
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                self._close_if_needed(conn)
+
+    @staticmethod
+    def _row_to_public_user(row: sqlite3.Row, include_hash: bool = False) -> dict:
+        data = {
+            "user_id": str(row["user_id"]),
+            "email": str(row["email"]),
+            "display_name": str(row["display_name"]),
+            "tenant_id": str(row["tenant_id"]),
+            "role": str(row["role"]),
+            "is_active": bool(row["is_active"]),
+            "must_change_password": bool(row["must_change_password"]),
+            "is_demo": bool(row["is_demo"]),
+            "created_at": str(row["created_at"]),
+        }
+        if include_hash:
+            data["password_hash"] = str(row["password_hash"])
+        return data
+
+    def create_user(
+        self,
+        tenant_id: str,
+        email: str,
+        display_name: str,
+        role: str,
+        password_plain: str,
+        must_change_password: bool = False,
+        is_demo: bool = False,
+        user_id: Optional[str] = None,
+    ) -> dict:
+        """Yeni kullanıcı oluşturur; düz şifre asla saklanmaz veya loglanmaz."""
+        tid = _require_tenant_id(tenant_id)
+        cleaned_email = normalize_and_validate_email(email)
+        cleaned_name = (display_name or "").strip()
+        if not cleaned_name:
+            raise ValueError("Görünen ad boş olamaz.")
+        if role not in VALID_ROLES:
+            raise ValueError(f"Geçersiz rol: '{role}'.")
+        validate_password_policy(password_plain, is_demo=is_demo)
+
+        uid = user_id or f"usr_{uuid.uuid4().hex[:12]}"
+        pw_hash = hash_password(password_plain)
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    tenant_row = conn.execute(
+                        "SELECT tenant_id FROM tenants WHERE tenant_id = ?",
+                        (tid,),
+                    ).fetchone()
+                    if tenant_row is None:
+                        raise ValueError(f"Bilinmeyen şirket: '{tid}'.")
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO users (
+                                user_id, email, display_name, tenant_id, role,
+                                password_hash, is_active, must_change_password, is_demo, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                            """,
+                            (
+                                uid,
+                                cleaned_email,
+                                cleaned_name,
+                                tid,
+                                role,
+                                pw_hash,
+                                1 if must_change_password else 0,
+                                1 if is_demo else 0,
+                                now,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ValueError("Bu e-posta adresi zaten kayıtlı.") from exc
+                row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+                return self._row_to_public_user(row)
+            finally:
+                self._close_if_needed(conn)
+
+    def get_user_by_email(self, email: str, include_hash: bool = False) -> Optional[dict]:
+        """E-postaya göre (trim + lowercase) kullanıcı döndürür."""
+        cleaned = (email or "").strip().lower()
+        if not cleaned:
+            return None
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE LOWER(email) = ?",
+                    (cleaned,),
+                ).fetchone()
+                return self._row_to_public_user(row, include_hash=include_hash) if row else None
+            finally:
+                self._close_if_needed(conn)
+
+    def get_user_by_id(self, user_id: str, include_hash: bool = False) -> Optional[dict]:
+        """user_id'ye göre kullanıcı döndürür."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                return self._row_to_public_user(row, include_hash=include_hash) if row else None
+            finally:
+                self._close_if_needed(conn)
+
+    def list_users(
+        self,
+        tenant_id: str,
+        include_demo: bool = True,
+        only_demo: bool = False,
+    ) -> list[dict]:
+        """Yalnızca belirtilen şirkete ait kullanıcıları (demo/gerçek ayrımıyla) listeler."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                if only_demo:
+                    rows = conn.execute(
+                        "SELECT * FROM users WHERE tenant_id = ? AND is_demo = 1 ORDER BY created_at ASC, email ASC",
+                        (tid,),
+                    ).fetchall()
+                elif include_demo:
+                    rows = conn.execute(
+                        "SELECT * FROM users WHERE tenant_id = ? ORDER BY created_at ASC, email ASC",
+                        (tid,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM users WHERE tenant_id = ? AND is_demo = 0 ORDER BY created_at ASC, email ASC",
+                        (tid,),
+                    ).fetchall()
+                return [self._row_to_public_user(r) for r in rows]
+            finally:
+                self._close_if_needed(conn)
+
+    def list_demo_users(self) -> list[dict]:
+        """Tüm şirketlerdeki demo kullanıcıları listeler (DEMO_MODE=true için)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM users WHERE is_demo = 1 AND is_active = 1 ORDER BY tenant_id ASC, role ASC"
+                ).fetchall()
+                return [self._row_to_public_user(r) for r in rows]
+            finally:
+                self._close_if_needed(conn)
+
+    def count_active_admins(self, tenant_id: str) -> int:
+        """Bir şirketin aktif admin sayısını döndürür (son admin koruması için)."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1",
+                    (tid,),
+                ).fetchone()
+                return int(row["cnt"]) if row is not None else 0
+            finally:
+                self._close_if_needed(conn)
+
+    def update_user(
+        self,
+        tenant_id: str,
+        user_id: str,
+        role: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        display_name: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Kullanıcının rolünü, aktiflik durumunu veya adını günceller (son admin korumalı)."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute(
+                        "SELECT * FROM users WHERE user_id = ? AND tenant_id = ?",
+                        (user_id, tid),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    new_role = role if role is not None else str(row["role"])
+                    if new_role not in VALID_ROLES:
+                        raise ValueError(f"Geçersiz rol: '{new_role}'.")
+                    new_active = bool(is_active) if is_active is not None else bool(row["is_active"])
+                    new_name = (display_name.strip() if display_name is not None else str(row["display_name"]))
+                    if not new_name:
+                        raise ValueError("Görünen ad boş olamaz.")
+
+                    # Şirketin son aktif admin'i (gerçek ve demo admin AYRI sayılarak!) korunur
+                    was_active_admin = str(row["role"]) == "admin" and bool(row["is_active"])
+                    will_be_active_admin = new_role == "admin" and new_active
+                    if was_active_admin and not will_be_active_admin:
+                        cnt_row = conn.execute(
+                            """
+                            SELECT COUNT(*) AS cnt FROM users
+                            WHERE tenant_id = ? AND role = 'admin' AND is_active = 1 AND is_demo = ?
+                            """,
+                            (tid, int(row["is_demo"])),
+                        ).fetchone()
+                        if int(cnt_row["cnt"]) <= 1:
+                            kind = "demo yöneticisi" if bool(row["is_demo"]) else "gerçek yöneticisi"
+                            raise PermissionError(
+                                f"LAST_ADMIN: Şirketin son aktif {kind} pasife alınamaz veya rolü düşürülemez."
+                            )
+
+                    conn.execute(
+                        "UPDATE users SET role = ?, is_active = ?, display_name = ? WHERE user_id = ? AND tenant_id = ?",
+                        (new_role, 1 if new_active else 0, new_name, user_id, tid),
+                    )
+                    # Rol değişimi veya pasife alma durumunda kullanıcının tüm oturumlarını anında sonlandır
+                    if new_role != str(row["role"]) or new_active != bool(row["is_active"]):
+                        conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+                    updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                    return self._row_to_public_user(updated)
+            finally:
+                self._close_if_needed(conn)
+
+    def set_user_password(
+        self,
+        user_id: str,
+        new_password_plain: str,
+        must_change_password: bool = False,
+        revoke_sessions: bool = True,
+        is_demo: bool = False,
+    ) -> Optional[dict]:
+        """Kullanıcının şifresini günceller; isteğe bağlı tüm aktif oturumları anında kapatır."""
+        validate_password_policy(new_password_plain, is_demo=is_demo)
+        pw_hash = hash_password(new_password_plain)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                    if row is None:
+                        return None
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?, must_change_password = ? WHERE user_id = ?",
+                        (pw_hash, 1 if must_change_password else 0, user_id),
+                    )
+                    if revoke_sessions:
+                        conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+                    updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+                    return self._row_to_public_user(updated)
+            finally:
+                self._close_if_needed(conn)
+
+    def create_auth_session(
+        self,
+        raw_token: str,
+        user_id: str,
+        base_tenant_id: str,
+        active_tenant_id: str,
+        active_user_name: str,
+        active_role: str,
+        is_demo: bool,
+        expires_at: float,
+    ) -> None:
+        """Oturumu yalnızca token'ın SHA-256 özetiyle SQLite'a kaydeder."""
+        token_hash = hash_session_token(raw_token)
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO auth_sessions (
+                            token_hash, user_id, base_tenant_id, active_tenant_id,
+                            active_user_name, active_role, is_demo, expires_at, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            token_hash,
+                            user_id,
+                            base_tenant_id,
+                            active_tenant_id,
+                            active_user_name,
+                            active_role,
+                            1 if is_demo else 0,
+                            expires_at,
+                            now,
+                        ),
+                    )
+            finally:
+                self._close_if_needed(conn)
+
+    def get_auth_session(self, raw_token: str) -> Optional[dict]:
+        """Token hash'ine göre aktif oturum + güncel kullanıcı kaydını döndürür."""
+        token_hash = hash_session_token(raw_token)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT s.token_hash, s.user_id, s.base_tenant_id, s.active_tenant_id,
+                           s.active_user_name, s.active_role, s.is_demo AS session_is_demo,
+                           s.expires_at, u.email, u.display_name, u.role AS base_role,
+                           u.is_active, u.must_change_password, u.is_demo AS user_is_demo
+                    FROM auth_sessions s
+                    INNER JOIN users u ON u.user_id = s.user_id
+                    WHERE s.token_hash = ?
+                    """,
+                    (token_hash,),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "token_hash": str(row["token_hash"]),
+                    "user_id": str(row["user_id"]),
+                    "email": str(row["email"]),
+                    "base_username": str(row["user_id"]),
+                    "base_tenant_id": str(row["base_tenant_id"]),
+                    "base_user_name": str(row["display_name"]),
+                    "base_role": str(row["base_role"]),
+                    "active_tenant_id": str(row["active_tenant_id"]),
+                    "active_user_name": str(row["active_user_name"]),
+                    "active_role": str(row["active_role"]),
+                    "is_active": bool(row["is_active"]),
+                    "must_change_password": bool(row["must_change_password"]),
+                    "is_demo": bool(row["session_is_demo"]) or bool(row["user_is_demo"]),
+                    "expires_at": float(row["expires_at"]),
+                }
+            finally:
+                self._close_if_needed(conn)
+
+    def delete_auth_session(self, raw_token: str) -> None:
+        """Verilen token'a ait oturumu SQLite'tan siler."""
+        token_hash = hash_session_token(raw_token)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+            finally:
+                self._close_if_needed(conn)
+
+    def delete_user_sessions(self, user_id: str, keep_raw_token: Optional[str] = None) -> None:
+        """Kullanıcının tüm oturumlarını (isteğe bağlı mevcut oturum hariç) sonlandırır."""
+        keep_hash = hash_session_token(keep_raw_token) if keep_raw_token else None
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    if keep_hash:
+                        conn.execute(
+                            "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+                            (user_id, keep_hash),
+                        )
+                    else:
+                        conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+            finally:
+                self._close_if_needed(conn)
 
     def get_product(self, tenant_id: str, product_id: str) -> Optional[Product]:
         """Yalnızca belirtilen tenant_id'ye ait ürünü döndürür."""

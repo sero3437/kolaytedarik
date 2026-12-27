@@ -18,9 +18,21 @@ def client() -> TestClient:
     return TestClient(app)
 
 
+_DEMO_EMAIL_MAP = {
+    "alpha_admin": "alpha.admin@example.com",
+    "alpha_approver": "alpha.approver@example.com",
+    "alpha_operator": "alpha.operator@example.com",
+    "alpha_viewer": "alpha.viewer@example.com",
+    "beta_admin": "beta.admin@example.com",
+    "beta_approver": "beta.approver@example.com",
+    "beta_operator": "beta.operator@example.com",
+}
+
+
 def login_headers(client: TestClient, username: str, password: str = "1234") -> dict[str, str]:
-    """Belirtilen kullanıcıyla giriş yapıp Authorization Bearer header sözlüğü döndürür."""
-    res = client.post("/api/auth/login", json={"username": username, "password": password})
+    """Belirtilen demo kullanıcıyla e-posta üzerinden giriş yapıp Bearer header sözlüğü döndürür."""
+    email = _DEMO_EMAIL_MAP.get(username, username)
+    res = client.post("/api/auth/login", json={"email": email, "password": password})
     assert res.status_code == 200, res.text
     return {"Authorization": f"Bearer {res.json()['token']}"}
 
@@ -36,7 +48,7 @@ def test_web_root_and_health_endpoints(client: TestClient) -> None:
     body = health_res.json()
     assert body["status"] == "ok"
     assert body["demo_mode"] is True
-    assert len(body["tenants"]) == 2
+    assert "tenants" not in body
 
 
 def test_tenant_dashboards_are_isolated(client: TestClient) -> None:
@@ -146,8 +158,9 @@ def test_end_to_end_http_approval_trace_and_demo_reset(client: TestClient) -> No
     assert approve_body["status"] == "completed"
     assert approve_body["logistics_order"]["order_id"].startswith("PO-")
 
-    # Trace uç noktası tüm düğüm sürelerini döndürmeli
-    trace_res = client.get(f"/api/traces/{thread_id}", headers=app_h)
+    # Trace uç noktası yalnızca admin rolüne açıktır (approver 403 almalı)
+    assert client.get(f"/api/traces/{thread_id}", headers=app_h).status_code == 403
+    trace_res = client.get(f"/api/traces/{thread_id}", headers=admin_h)
     assert trace_res.status_code == 200
     trace_body = trace_res.json()
     assert trace_body["summary"]["span_count"] >= 7
@@ -180,8 +193,10 @@ def test_contracts_rag_endpoint_enforces_active_and_tenant_isolation(client: Tes
 
 
 def test_eval_endpoint_returns_100_percent_and_rbac_matrix(client: TestClient) -> None:
-    alpha_h = login_headers(client, "alpha_viewer")
-    res = client.post("/api/eval/run", headers=alpha_h)
+    viewer_h = login_headers(client, "alpha_viewer")
+    assert client.post("/api/eval/run", headers=viewer_h).status_code == 403
+    admin_h = login_headers(client, "alpha_admin")
+    res = client.post("/api/eval/run", headers=admin_h)
     assert res.status_code == 200
     body = res.json()
     assert body["report"]["overall_pass_rate"] == 100.0
@@ -295,7 +310,7 @@ def test_auth_blocks_non_admin_impersonation_and_role_spoofing(client: TestClien
     # Admin olarak giriş yap -> demo modunda roller arası geçiş yapabilmeli
     admin_res = client.post(
         "/api/auth/login",
-        json={"username": "alpha_admin", "quick_login": True},
+        json={"email": "alpha.admin@example.com", "quick_login": True},
     )
     assert admin_res.status_code == 200
     admin_h = {"Authorization": f"Bearer {admin_res.json()['token']}"}

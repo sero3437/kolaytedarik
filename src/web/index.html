@@ -36,6 +36,10 @@
           <span class="nav-icon">✓</span>
           <span>Güvenlik &amp; Eval</span>
         </a>
+        <a href="/users" class="nav-item" data-route="/users">
+          <span class="nav-icon">◎</span>
+          <span>Kullanıcılar</span>
+        </a>
       </nav>
 
       <div class="sidebar-footer">
@@ -350,7 +354,120 @@
             </div>
           </section>
         </section>
+
+        <!-- SAYFA 5: ADMİN-ONLY KULLANICILAR (/users) -->
+        <section id="page-users" class="page-view hidden">
+          <div id="tempPasswordBox" class="alert success hidden" role="status">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap;">
+              <div>
+                <strong id="tempPasswordTitle">Geçici şifre oluşturuldu</strong>
+                <div style="margin-top:6px;">
+                  Kullanıcı: <strong id="tempPasswordEmail"></strong> •
+                  Geçici Şifre: <code id="tempPasswordValue" style="font-size:15px; user-select:all; padding:2px 6px; background:rgba(0,0,0,0.25); border-radius:4px;"></code>
+                </div>
+                <div style="margin-top:4px; font-size:12px;">
+                  Bu geçici şifre yalnızca bir kez gösterilir; e-posta gönderilmez. Lütfen güvenli şekilde kullanıcıya iletin.
+                </div>
+              </div>
+              <button id="tempPasswordDismissBtn" class="btn btn-secondary" type="button">Gizle</button>
+            </div>
+          </div>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Yeni Kullanıcı Ekle</h2>
+                <p class="panel-desc">Yalnızca kendi şirketinize kullanıcı eklenir; kullanıcı ilk girişte şifresini değiştirmek zorundadır</p>
+              </div>
+              <span class="badge badge-purple">Yalnızca Yönetici</span>
+            </div>
+            <form id="createUserForm" style="display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end;">
+              <label class="control-group" style="flex:1; min-width:200px;">
+                <span>E-posta</span>
+                <input id="newUserEmail" type="email" placeholder="ornek@sirket.com" required />
+              </label>
+              <label class="control-group" style="flex:1; min-width:180px;">
+                <span>Görünen Ad</span>
+                <input id="newUserDisplayName" type="text" placeholder="Ad Soyad" required />
+              </label>
+              <label class="control-group" style="min-width:160px;">
+                <span>Rol</span>
+                <select id="newUserRole">
+                  <option value="viewer">İzleyici (viewer)</option>
+                  <option value="operator" selected>Operatör (operator)</option>
+                  <option value="approver">Onay Yetkilisi (approver)</option>
+                  <option value="admin">Yönetici (admin)</option>
+                </select>
+              </label>
+              <button class="btn btn-primary" type="submit">Kullanıcı Ekle</button>
+            </form>
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Şirket Kullanıcıları</h2>
+                <p class="panel-desc">Kullanıcılar silinmez, geçmiş onay kayıtlarını korumak için pasife alınır</p>
+              </div>
+              <button id="refreshUsersBtn" class="btn btn-secondary" type="button">Yenile</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ad</th>
+                    <th>E-posta</th>
+                    <th>Tür</th>
+                    <th>Durum</th>
+                    <th>Rol</th>
+                    <th>İşlemler</th>
+                  </tr>
+                </thead>
+                <tbody id="usersTableBody">
+                  <tr><td colspan="6" class="muted">Kullanıcı listesi yükleniyor...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </section>
       </main>
+    </div>
+  </div>
+
+  <!-- ZORUNLU ŞİFRE DEĞİŞTİRME EKRANI (MUST_CHANGE_PASSWORD) -->
+  <div id="forcePasswordOverlay" class="login-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="forcePwTitle">
+    <div class="login-card" style="max-width:460px; grid-template-columns:1fr;">
+      <div class="login-left">
+        <div class="sidebar-brand" style="border:none; padding:0; margin-bottom:16px;">
+          <div class="brand-logo">P</div>
+          <div>
+            <div id="forcePwTitle" class="brand-name">Şifre Değiştirme Zorunlu</div>
+            <div class="brand-tag">Geçici şifrenizle devam edemezsiniz</div>
+          </div>
+        </div>
+        <p class="muted" style="font-size:13px; margin:0 0 16px;">
+          Güvenliğiniz için lütfen en az <strong>10 karakterli</strong> ve geçici şifrenizden farklı yeni bir şifre belirleyin.
+        </p>
+        <form id="forcePasswordForm" class="login-form">
+          <label class="control-group">
+            <span>Mevcut / Geçici Şifre</span>
+            <input id="forceCurrentPassword" type="password" required />
+          </label>
+          <label class="control-group">
+            <span>Yeni Şifre (en az 10 karakter)</span>
+            <input id="forceNewPassword" type="password" minlength="10" required />
+          </label>
+          <label class="control-group">
+            <span>Yeni Şifre (tekrar)</span>
+            <input id="forceConfirmPassword" type="password" minlength="10" required />
+          </label>
+          <div id="forcePasswordError" class="alert error hidden" style="margin:0;"></div>
+          <div style="display:flex; gap:10px;">
+            <button class="btn btn-primary" type="submit" style="flex:1;">Şifreyi Güncelle</button>
+            <button id="forcePasswordLogoutBtn" class="btn btn-secondary" type="button">Çıkış Yap</button>
+          </div>
+        </form>
+      </div>
     </div>
   </div>
 
@@ -370,8 +487,8 @@
         </p>
         <form id="loginForm" class="login-form">
           <label class="control-group">
-            <span>Kullanıcı Adı</span>
-            <input id="loginUsername" type="text" placeholder="ör. alpha_admin veya alpha_operator" required />
+            <span>E-posta</span>
+            <input id="loginUsername" type="email" placeholder="ör. alpha.admin@example.com" required />
           </label>
           <label class="control-group">
             <span id="loginPasswordLabel">Şifre</span>
@@ -426,6 +543,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

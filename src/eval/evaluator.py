@@ -377,6 +377,10 @@ def run_evaluation_suite(
     from src.api.app import create_app
 
     http_app = create_app(db_path=":memory:", chroma_persist_dir=None, demo_mode=False)
+    # Kural D: Eval kendi bellek-içi DB'sinde geçici kullanıcılar oluşturur; demo login açılmaz
+    http_repo = http_app.state.runtime.repo
+    http_repo.create_user("tenant_alpha", "eval.operator@example.com", "Eval Op", "operator", "EvalOpPass1234!", False, False)
+    http_repo.create_user("tenant_alpha", "eval.approver@example.com", "Eval Appr", "approver", "EvalApprPass123!", False, False)
     http_client = TestClient(http_app)
     http_checks = 0
     http_passed = 0
@@ -388,11 +392,11 @@ def run_evaluation_suite(
 
     # 2) DEMO_MODE=false iken quick_login ve demo reset 403 dönmeli
     http_checks += 1
-    if http_client.post("/api/auth/login", json={"username": "alpha_admin", "quick_login": True}).status_code == 403:
+    if http_client.post("/api/auth/login", json={"email": "alpha.admin@example.com", "quick_login": True}).status_code == 403:
         http_passed += 1
 
-    # 3) Geçerli alpha_operator token'ı ile Beta dashboard'una erişim 403 dönmeli
-    login_r = http_client.post("/api/auth/login", json={"username": "alpha_operator", "password": "1234"})
+    # 3) Geçerli operator token'ı ile Beta dashboard'una erişim 403 dönmeli
+    login_r = http_client.post("/api/auth/login", json={"email": "eval.operator@example.com", "password": "EvalOpPass1234!"})
     alpha_tok = login_r.json()["token"] if login_r.status_code == 200 else ""
     http_checks += 1
     if alpha_tok and http_client.get(
@@ -401,8 +405,8 @@ def run_evaluation_suite(
     ).status_code == 403:
         http_passed += 1
 
-    # 4) Geçerli alpha_approver kendi başlattığı süreci demo_mode=false iken onaylayamamalı (SoD 403)
-    app_login_r = http_client.post("/api/auth/login", json={"username": "alpha_approver", "password": "1234"})
+    # 4) Geçerli approver kendi başlattığı süreci demo_mode=false iken onaylayamamalı (SoD 403)
+    app_login_r = http_client.post("/api/auth/login", json={"email": "eval.approver@example.com", "password": "EvalApprPass123!"})
     app_tok = app_login_r.json()["token"] if app_login_r.status_code == 200 else ""
     http_checks += 1
     if app_tok:

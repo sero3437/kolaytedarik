@@ -43,9 +43,17 @@ from src.agents.procurement_agent import _match_supplier_contract_benefits
 from src.config.llm_factory import _is_missing_key, get_llm
 from src.config.settings import get_settings
 from src.db.repository import SQLiteRepository
-from src.db.seed import seed_database, seed_database_if_empty
+from src.db.seed import ensure_demo_users, seed_database, seed_database_if_empty
 from src.eval import run_evaluation_suite
 from src.schemas.models import ApprovalDecision, InventoryAnalysis
+from src.security.auth_utils import (
+    DUMMY_PASSWORD_HASH,
+    generate_temp_password,
+    hash_session_token,
+    normalize_and_validate_email,
+    validate_password_policy,
+    verify_password,
+)
 from src.graph import (
     build_procurement_graph,
     resume_procurement_approval,
@@ -58,84 +66,6 @@ from src.security import ROLE_PERMISSIONS, RoleType, TenantContext, authorize_te
 
 # Proje içindeki src/web klasörünün kesin dosya yolu
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-
-# Arayüzdeki şirket seçici için sabit şirket bilgileri
-TENANT_CATALOG = {
-    "tenant_alpha": {"tenant_id": "tenant_alpha", "name": "Alpha Endüstriyel Elektronik A.Ş."},
-    "tenant_beta": {"tenant_id": "tenant_beta", "name": "Beta Medikal Cihazlar Ltd."},
-}
-
-def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
-    """Parolayı rastgele tuz (salt) ile PBKDF2-HMAC-SHA256 kullanarak hashler."""
-    actual_salt = salt if salt is not None else secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), actual_salt, 100_000)
-    return f"{actual_salt.hex()}:{digest.hex()}"
-
-
-def _verify_password(password: str, stored_hash: str) -> bool:
-    """Girilen parolayı sabit zamanlı karşılaştırma (hmac.compare_digest) ile doğrular."""
-    try:
-        salt_hex, digest_hex = stored_hash.split(":", 1)
-        salt = bytes.fromhex(salt_hex)
-        expected = bytes.fromhex(digest_hex)
-    except ValueError:
-        return False
-    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return hmac.compare_digest(actual, expected)
-
-
-# Demo giriş ekranı için önceden tanımlı şirket kullanıcı hesapları (tuzlu hash ile)
-DEMO_ACCOUNTS = {
-    "alpha_admin": {
-        "username": "alpha_admin",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_alpha",
-        "user_name": "Selin Admin",
-        "role": "admin",
-    },
-    "alpha_approver": {
-        "username": "alpha_approver",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_alpha",
-        "user_name": "Ahmet Müdür",
-        "role": "approver",
-    },
-    "alpha_operator": {
-        "username": "alpha_operator",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_alpha",
-        "user_name": "Ece Operatör",
-        "role": "operator",
-    },
-    "alpha_viewer": {
-        "username": "alpha_viewer",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_alpha",
-        "user_name": "Ali İzleyici",
-        "role": "viewer",
-    },
-    "beta_admin": {
-        "username": "beta_admin",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_beta",
-        "user_name": "Burak Beta Admin",
-        "role": "admin",
-    },
-    "beta_approver": {
-        "username": "beta_approver",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_beta",
-        "user_name": "Deniz Beta Müdür",
-        "role": "approver",
-    },
-    "beta_operator": {
-        "username": "beta_operator",
-        "password_hash": _hash_password("1234"),
-        "tenant_id": "tenant_beta",
-        "user_name": "Mert Beta Operatör",
-        "role": "operator",
-    },
-}
 
 
 # ------------------------------------------------------------------------------
@@ -163,11 +93,34 @@ class ConsumeStockRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """Kullanıcı girişi veya (yalnızca demo modunda) tek tıkla demo hesabı seçimi için istek modeli."""
+    """E-posta + şifre girişi (veya yalnızca DEMO_MODE=true iken tek tık demo girişi)."""
 
-    username: str = Field(..., min_length=1, max_length=64)
+    email: str = Field(..., min_length=1, max_length=254)
     password: Optional[str] = Field(default=None, max_length=128)
     quick_login: bool = Field(default=False)
+
+
+class ChangePasswordRequest(BaseModel):
+    """Kullanıcının kendi şifresini değiştirmesi için istek modeli."""
+
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=1, max_length=128)
+
+
+class CreateUserRequest(BaseModel):
+    """Admin'in kendi şirketine yeni kullanıcı eklemesi için istek modeli."""
+
+    email: str = Field(..., min_length=3, max_length=254)
+    display_name: str = Field(..., min_length=1, max_length=100)
+    role: RoleType
+
+
+class UpdateUserRequest(BaseModel):
+    """Admin'in kendi şirketindeki kullanıcıyı güncellemesi (rol/aktiflik/ad) için model."""
+
+    role: Optional[RoleType] = None
+    is_active: Optional[bool] = None
+    display_name: Optional[str] = Field(default=None, min_length=1, max_length=100)
 
 
 class ImpersonateRequest(BaseModel):
@@ -247,6 +200,9 @@ class AppRuntime:
 
         self.repo = SQLiteRepository(db_path=resolved_db)
         seed_database_if_empty(self.repo)
+        # Demo kullanıcılar yalnızca DEMO_MODE=true iken oluşturulur
+        if self.demo_mode:
+            ensure_demo_users(self.repo)
         self.store, _ = ingest_contracts(
             contracts_dir=resolved_contracts,
             persist_directory=resolved_chroma,
@@ -264,9 +220,7 @@ class AppRuntime:
         self.live_graph = None
         # Oturumların son durumlarını hızlı dashboard listesi için bellekte özetleriz
         self.sessions: dict[str, dict] = {}
-        # Giriş yapan kullanıcıların doğrulanmış token -> oturum bilgisi haritası
-        self.auth_sessions: dict[str, dict] = {}
-        # IP / istemci bazlı başarısız giriş deneme zaman damgaları (rate limiting)
+        # IP ve email+IP bazlı başarısız giriş deneme zaman damgaları (rate limiting)
         self._login_attempts: dict[str, list[float]] = {}
         # Eşzamanlı onay yarışını (race condition) engelleyen thread_id bazlı kilitler
         self._decision_locks: dict[str, threading.Lock] = {}
@@ -319,47 +273,79 @@ class AppRuntime:
         self.live_graph = None
         self.sessions.clear()
 
-    def check_login_rate_limit(self, client_key: str) -> None:
-        """Zaman penceresi içindeki başarısız giriş sayısı sınırı aştıysa 429 döndürür."""
+    def check_login_rate_limit(self, email_ip_key: str, ip_key: str) -> None:
+        """Zaman penceresi içinde email+IP (5) ve genel IP (20) sınırlarını kontrol eder."""
         now = time.monotonic()
         cutoff = now - self.login_window_seconds
-        recent = [ts for ts in self._login_attempts.get(client_key, []) if ts > cutoff]
-        self._login_attempts[client_key] = recent
-        if len(recent) >= self.login_max_attempts:
+        recent_pair = [ts for ts in self._login_attempts.get(email_ip_key, []) if ts > cutoff]
+        self._login_attempts[email_ip_key] = recent_pair
+        if len(recent_pair) >= self.login_max_attempts:
+            raise HTTPException(
+                status_code=429,
+                detail="Çok fazla başarısız giriş denemesi. Lütfen bir süre sonra tekrar deneyin.",
+            )
+        ip_limit = self.login_max_attempts * 4
+        recent_ip = [ts for ts in self._login_attempts.get(ip_key, []) if ts > cutoff]
+        self._login_attempts[ip_key] = recent_ip
+        if len(recent_ip) >= ip_limit:
             raise HTTPException(
                 status_code=429,
                 detail="Çok fazla başarısız giriş denemesi. Lütfen bir süre sonra tekrar deneyin.",
             )
 
-    def record_failed_login(self, client_key: str) -> None:
-        """Başarısız giriş denemesini hız sınırı penceresine kaydeder."""
+    def record_failed_login(self, email_ip_key: str, ip_key: str) -> None:
+        """Başarısız giriş denemesini hem email+IP hem genel IP sayacına ekler."""
         now = time.monotonic()
         cutoff = now - self.login_window_seconds
-        recent = [ts for ts in self._login_attempts.get(client_key, []) if ts > cutoff]
-        recent.append(now)
-        self._login_attempts[client_key] = recent
+        for key in (email_ip_key, ip_key):
+            recent = [ts for ts in self._login_attempts.get(key, []) if ts > cutoff]
+            recent.append(now)
+            self._login_attempts[key] = recent
 
-    def clear_login_attempts(self, client_key: str) -> None:
-        """Başarılı giriş sonrası hız sınırı sayacını sıfırlar."""
-        self._login_attempts.pop(client_key, None)
+    def clear_login_attempts(self, email_ip_key: str) -> None:
+        """Başarılı giriş sonrası email+IP sayacını sıfırlar."""
+        self._login_attempts.pop(email_ip_key, None)
 
-    def get_valid_session(self, authorization: Optional[str]) -> dict:
+    def get_valid_session(
+        self,
+        authorization: Optional[str],
+        allow_password_change_pending: bool = False,
+    ) -> dict:
         """
-        Bearer token'ı doğrular ve süresi dolmamış sunucu oturumunu döndürür.
-        Token yoksa, geçersizse veya süresi dolmuşsa 401 fırlatır.
+        Bearer token'ı SQLite auth_sessions (SHA-256 hash) üzerinden doğrular.
+        Token yoksa/geçersizse/süresi dolmuşsa/demo modu kapalıyken demo oturumuysa 401 döner.
+        must_change_password=True iken izin verilen uçlar dışındaki istekler 403 döner.
         """
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(status_code=401, detail="Kimlik doğrulama gerekli.")
         token = authorization.split(" ", 1)[1].strip()
         if not token:
             raise HTTPException(status_code=401, detail="Kimlik doğrulama gerekli.")
-        session = self.auth_sessions.get(token)
+        session = self.repo.get_auth_session(token)
         if session is None:
             raise HTTPException(status_code=401, detail="Oturum geçersiz veya süresi dolmuş.")
         if time.time() > session["expires_at"]:
-            self.auth_sessions.pop(token, None)
+            self.repo.delete_auth_session(token)
             raise HTTPException(status_code=401, detail="Oturum süresi doldu; lütfen tekrar giriş yapın.")
+        if not session["is_active"]:
+            self.repo.delete_auth_session(token)
+            raise HTTPException(status_code=401, detail="Hesabınız devre dışı bırakılmıştır.")
+        if session["is_demo"] and not self.demo_mode:
+            self.repo.delete_auth_session(token)
+            raise HTTPException(status_code=401, detail="Demo modu kapalıyken demo oturumları geçersizdir.")
+        if session["must_change_password"] and not allow_password_change_pending:
+            raise HTTPException(
+                status_code=403,
+                detail="Devam etmeden önce geçici şifrenizi değiştirmeniz gerekiyor.",
+            )
         return session
+
+    def get_tenant_or_404(self, tenant_id: str) -> dict:
+        """Şirket kaydını SQLite tenants tablosundan döndürür; yoksa 404 fırlatır."""
+        tenant = self.repo.get_tenant(tenant_id)
+        if tenant is None:
+            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        return tenant
 
     def resolve_context(
         self,
@@ -439,6 +425,7 @@ def create_app(
     @app.get("/orders", include_in_schema=False)
     @app.get("/contracts", include_in_schema=False)
     @app.get("/eval", include_in_schema=False)
+    @app.get("/users", include_in_schema=False)
     def serve_index():
         """Tüm ön yüz sayfaları (/, /orders, /contracts, /eval) için SaaS kabuğunu sunar."""
         index_path = WEB_DIR / "index.html"
@@ -453,7 +440,6 @@ def create_app(
             "status": "ok",
             "demo_mode": runtime.demo_mode,
             "gemini_configured": runtime.is_gemini_configured(),
-            "tenants": list(TENANT_CATALOG.values()),
         }
 
     @app.get("/api/auth/accounts")
@@ -464,23 +450,28 @@ def create_app(
                 status_code=403,
                 detail="Demo modu kapalıyken demo hesap listesi erişime kapalıdır.",
             )
+        demo_users = runtime.repo.list_demo_users()
         return {
             "accounts": [
                 {
-                    "username": acc["username"],
-                    "tenant_id": acc["tenant_id"],
-                    "user_name": acc["user_name"],
-                    "role": acc["role"],
+                    "user_id": u["user_id"],
+                    "email": u["email"],
+                    "tenant_id": u["tenant_id"],
+                    "user_name": u["display_name"],
+                    "role": u["role"],
                 }
-                for acc in DEMO_ACCOUNTS.values()
+                for u in demo_users
             ]
         }
 
     @app.post("/api/auth/login")
     def login_endpoint(payload: LoginRequest, request: Request) -> dict:
-        """Kullanıcıyı tuzlu parola hashi ve hız sınırı (rate limit) ile doğrular."""
-        client_key = request.client.host if request.client else "unknown"
-        runtime.check_login_rate_limit(client_key)
+        """Kullanıcıyı e-posta + tuzlu parola hashi + çift hız sınırı (email+IP ve IP) ile doğrular."""
+        client_ip = request.client.host if request.client else "unknown"
+        email_norm = (payload.email or "").strip().lower()
+        email_ip_key = f"{email_norm}|{client_ip}"
+        ip_key = f"ip|{client_ip}"
+        runtime.check_login_rate_limit(email_ip_key, ip_key)
 
         if payload.quick_login and not runtime.demo_mode:
             raise HTTPException(
@@ -488,30 +479,93 @@ def create_app(
                 detail="Demo modu kapalıyken hızlı giriş kullanılamaz.",
             )
 
-        account = DEMO_ACCOUNTS.get(payload.username.strip())
-        if account is None:
-            runtime.record_failed_login(client_key)
-            raise HTTPException(status_code=401, detail="Geçersiz kullanıcı adı veya şifre.")
+        invalid_detail = "Geçersiz e-posta veya şifre."
+        user = runtime.repo.get_user_by_email(email_norm, include_hash=True)
+        if user is None or not user["is_active"] or (user["is_demo"] and not runtime.demo_mode):
+            # Zamanlama farkını azaltmak için sahte parola doğrulaması yap
+            if not payload.quick_login:
+                verify_password(payload.password or "", DUMMY_PASSWORD_HASH)
+            runtime.record_failed_login(email_ip_key, ip_key)
+            raise HTTPException(status_code=401, detail=invalid_detail)
+
+        if payload.quick_login and not user["is_demo"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Hızlı giriş yalnızca demo hesapları için geçerlidir.",
+            )
 
         if not payload.quick_login:
-            if not payload.password or not _verify_password(payload.password, account["password_hash"]):
-                runtime.record_failed_login(client_key)
-                raise HTTPException(status_code=401, detail="Geçersiz kullanıcı adı veya şifre.")
+            if not payload.password or not verify_password(payload.password, user["password_hash"]):
+                runtime.record_failed_login(email_ip_key, ip_key)
+                raise HTTPException(status_code=401, detail=invalid_detail)
 
-        runtime.clear_login_attempts(client_key)
+        runtime.clear_login_attempts(email_ip_key)
         token = secrets.token_urlsafe(24)
-        session_data = {
-            "base_username": account["username"],
-            "base_tenant_id": account["tenant_id"],
-            "base_user_name": account["user_name"],
-            "base_role": account["role"],
-            "active_tenant_id": account["tenant_id"],
-            "active_user_name": account["user_name"],
-            "active_role": account["role"],
-            "expires_at": time.time() + runtime.session_ttl_seconds,
+        expires_at = time.time() + runtime.session_ttl_seconds
+        runtime.repo.create_auth_session(
+            raw_token=token,
+            user_id=user["user_id"],
+            base_tenant_id=user["tenant_id"],
+            active_tenant_id=user["tenant_id"],
+            active_user_name=user["display_name"],
+            active_role=user["role"],
+            is_demo=bool(user["is_demo"]),
+            expires_at=expires_at,
+        )
+        return {
+            "token": token,
+            "user_id": user["user_id"],
+            "email": user["email"],
+            "base_tenant_id": user["tenant_id"],
+            "base_user_name": user["display_name"],
+            "base_role": user["role"],
+            "active_tenant_id": user["tenant_id"],
+            "active_user_name": user["display_name"],
+            "active_role": user["role"],
+            "must_change_password": bool(user["must_change_password"]),
+            "expires_at": expires_at,
         }
-        runtime.auth_sessions[token] = session_data
-        return {"token": token, **session_data}
+
+    @app.post("/api/auth/change-password")
+    def change_password_endpoint(
+        payload: ChangePasswordRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """Kullanıcının kendi şifresini değiştirmesini sağlar; diğer tüm oturumları kapatır."""
+        session = runtime.get_valid_session(authorization, allow_password_change_pending=True)
+        pw_rate_key = f"pwchange|{session['user_id']}"
+        pw_ip_dummy = f"pwchange_global|{session['user_id']}"
+        runtime.check_login_rate_limit(pw_rate_key, pw_ip_dummy)
+
+        user = runtime.repo.get_user_by_id(session["user_id"], include_hash=True)
+        if user is None or not verify_password(payload.current_password, user["password_hash"]):
+            runtime.record_failed_login(pw_rate_key, pw_ip_dummy)
+            raise HTTPException(status_code=401, detail="Mevcut şifre hatalı.")
+
+        # Yeni şifre mevcut/geçici şifreyle aynı olamaz
+        if payload.new_password == payload.current_password:
+            raise HTTPException(
+                status_code=400,
+                detail="Yeni şifre mevcut veya geçici şifreyle aynı olamaz.",
+            )
+
+        runtime.clear_login_attempts(pw_rate_key)
+        runtime.clear_login_attempts(pw_ip_dummy)
+        try:
+            runtime.repo.set_user_password(
+                user_id=session["user_id"],
+                new_password_plain=payload.new_password,
+                must_change_password=False,
+                revoke_sessions=False,
+                is_demo=bool(user["is_demo"]),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Mevcut oturum açık kalır, kullanıcının diğer tüm oturumları anında kapatılır
+        current_token = authorization.split(" ", 1)[1].strip() if authorization else ""
+        runtime.repo.delete_user_sessions(session["user_id"], keep_raw_token=current_token)
+        return {"status": "password_changed", "must_change_password": False}
 
     @app.post("/api/auth/impersonate")
     def impersonate_endpoint(
@@ -530,6 +584,13 @@ def create_app(
 
         session = runtime.get_valid_session(authorization)
 
+        # Rol/şirket geçişi (impersonate) YALNIZCA demo hesapları için geçerlidir!
+        if not session["is_demo"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Rol veya şirket geçişi yalnızca demo hesapları için kullanılabilir.",
+            )
+
         if session["base_role"] != "admin":
             raise HTTPException(
                 status_code=403,
@@ -540,8 +601,7 @@ def create_app(
             )
 
         target_tenant = payload.target_tenant_id or session["active_tenant_id"]
-        if target_tenant not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{target_tenant}'")
+        runtime.get_tenant_or_404(target_tenant)
 
         role_names = {
             "viewer": "İzleyici (Admin Demo)",
@@ -549,19 +609,142 @@ def create_app(
             "approver": "Onay Yetkilisi (Admin Demo)",
             "admin": session["base_user_name"],
         }
-        session["active_role"] = payload.target_role
-        session["active_tenant_id"] = target_tenant
-        session["active_user_name"] = role_names[payload.target_role]
         token = authorization.split(" ", 1)[1].strip() if authorization else ""
-        return {"token": token, **session}
+        token_hash = hash_session_token(token)
+        conn = runtime.repo._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE auth_sessions
+                    SET active_tenant_id = ?, active_user_name = ?, active_role = ?
+                    WHERE token_hash = ?
+                    """,
+                    (target_tenant, role_names[payload.target_role], payload.target_role, token_hash),
+                )
+        finally:
+            runtime.repo._close_if_needed(conn)
+        updated = runtime.repo.get_auth_session(token) or session
+        return {"token": token, **updated}
 
     @app.post("/api/auth/logout")
     def logout_endpoint(authorization: Optional[str] = Header(default=None)) -> dict:
-        """Kullanıcının aktif oturum token'ını sunucudan siler."""
+        """Kullanıcının aktif oturum token'ını SQLite auth_sessions tablosundan siler."""
         if authorization and authorization.lower().startswith("bearer "):
             token = authorization.split(" ", 1)[1].strip()
-            runtime.auth_sessions.pop(token, None)
+            runtime.repo.delete_auth_session(token)
         return {"status": "logged_out"}
+
+    # ------------------------------------------------------------------
+    # ADMİN-ONLY KULLANICI YÖNETİMİ (Kendi şirketiyle sınırlı)
+    # ------------------------------------------------------------------
+    def _require_admin(authorization: Optional[str]) -> tuple[dict, TenantContext]:
+        session = runtime.get_valid_session(authorization)
+        ctx = runtime.resolve_context(authorization)
+        if ctx.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="RBAC Yetki İhlali: Bu işlem için 'admin' yetkisi gereklidir.",
+            )
+        return session, ctx
+
+    @app.get("/api/users")
+    def list_users_endpoint(authorization: Optional[str] = Header(default=None)) -> dict:
+        """Admin kullanıcının yalnızca kendi şirketindeki (demo/gerçek ayrımıyla) kullanıcıları listeler."""
+        session, ctx = _require_admin(authorization)
+        if session["is_demo"]:
+            users = runtime.repo.list_users(ctx.tenant_id, only_demo=True)
+        else:
+            users = runtime.repo.list_users(ctx.tenant_id, include_demo=False)
+        return {"users": users}
+
+    @app.post("/api/users")
+    def create_user_endpoint(
+        payload: CreateUserRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """Admin kendi şirketine yeni kullanıcı ekler; demo admin yalnızca demo kullanıcı açabilir."""
+        session, ctx = _require_admin(authorization)
+        temp_password = generate_temp_password(16)
+        actor_is_demo = bool(session["is_demo"])
+        try:
+            user = runtime.repo.create_user(
+                tenant_id=ctx.tenant_id,
+                email=payload.email,
+                display_name=payload.display_name,
+                role=payload.role,
+                password_plain=temp_password,
+                must_change_password=True,
+                is_demo=actor_is_demo,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "user": user,
+            "temporary_password": temp_password,
+            "notice": "Bu geçici şifre yalnızca bir kez gösterilir; e-posta gönderilmez.",
+        }
+
+    @app.patch("/api/users/{user_id}")
+    def update_user_endpoint(
+        user_id: str,
+        payload: UpdateUserRequest,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """Admin kendi şirketindeki kullanıcıyı günceller (demo admin gerçek kullanıcıya dokunamaz)."""
+        session, ctx = _require_admin(authorization)
+        target = runtime.repo.get_user_by_id(user_id)
+        if target is None or target["tenant_id"] != ctx.tenant_id:
+            raise HTTPException(status_code=404, detail="Kullanıcı bu şirkette bulunamadı.")
+        if bool(target["is_demo"]) != bool(session["is_demo"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Demo hesapları gerçek kullanıcıları yönetemez.",
+            )
+        try:
+            updated = runtime.repo.update_user(
+                tenant_id=ctx.tenant_id,
+                user_id=user_id,
+                role=payload.role,
+                is_active=payload.is_active,
+                display_name=payload.display_name,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Kullanıcı bu şirkette bulunamadı.")
+        return {"user": updated}
+
+    @app.post("/api/users/{user_id}/reset-password")
+    def reset_user_password_endpoint(
+        user_id: str,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """Admin kendi şirketindeki kullanıcının şifresini sıfırlar (demo/gerçek ayrımı zorunlu)."""
+        session, ctx = _require_admin(authorization)
+        target = runtime.repo.get_user_by_id(user_id)
+        if target is None or target["tenant_id"] != ctx.tenant_id:
+            raise HTTPException(status_code=404, detail="Kullanıcı bu şirkette bulunamadı.")
+        if bool(target["is_demo"]) != bool(session["is_demo"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Demo hesapları gerçek kullanıcıların şifresini sıfırlayamaz.",
+            )
+        temp_password = generate_temp_password(16)
+        updated = runtime.repo.set_user_password(
+            user_id=user_id,
+            new_password_plain=temp_password,
+            must_change_password=True,
+            revoke_sessions=True,
+            is_demo=bool(target["is_demo"]),
+        )
+        return {
+            "user": updated,
+            "temporary_password": temp_password,
+            "notice": "Bu geçici şifre yalnızca bir kez gösterilir; e-posta gönderilmez.",
+        }
 
     @app.get("/api/tenants/{tenant_id}/dashboard")
     def get_tenant_dashboard(
@@ -569,8 +752,7 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """Seçilen şirketin ürünlerini, aktif oturumlarını ve resmi siparişlerini döndürür."""
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        tenant_info = runtime.get_tenant_or_404(tenant_id)
 
         try:
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
@@ -594,13 +776,21 @@ def create_app(
             for p in products
         ]
         orders = [o.model_dump() for o in runtime.repo.list_purchase_orders(tenant_id)]
-        # Yalnızca bu şirkete ait oturumları en yeniden eskiye sırala
-        tenant_sessions = [
-            s for s in reversed(list(runtime.sessions.values())) if s["tenant_id"] == tenant_id
-        ]
+        # Yalnızca bu şirkete ait oturumları en yeniden eskiye sırala;
+        # admin dışı rollerde teknik trace (spans, trace_summary) gizlenir.
+        tenant_sessions = []
+        for s in reversed(list(runtime.sessions.values())):
+            if s["tenant_id"] != tenant_id:
+                continue
+            if ctx.role == "admin":
+                tenant_sessions.append(s)
+            else:
+                tenant_sessions.append(
+                    {k: v for k, v in s.items() if k not in ("spans", "trace_summary")}
+                )
 
         return {
-            "tenant": TENANT_CATALOG[tenant_id],
+            "tenant": tenant_info,
             "gemini_configured": runtime.is_gemini_configured(),
             "products": product_rows,
             "sessions": tenant_sessions,
@@ -888,11 +1078,16 @@ def create_app(
         thread_id: str,
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
-        """Belirli bir oturuma ait ajan süre çubuğu (WorkflowTracer) kayıtlarını döndürür."""
+        """Belirli bir oturuma ait ajan süre çubuğu (WorkflowTracer) kayıtlarını döndürür (admin only)."""
         try:
             ctx = runtime.resolve_context(authorization)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if ctx.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="RBAC Yetki İhlali: Teknik izleme kayıtları yalnızca 'admin' rolüne açıktır.",
+            )
 
         session = runtime.sessions.get(thread_id)
         if session is None:
@@ -926,8 +1121,7 @@ def create_app(
         Seçilen şirketin sözleşmelerini listeler ve opsiyonel 'query' parametresiyle
         ChromaDB + BM25 + RRF Hibrit RAG aramasını canlı test eder.
         """
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        runtime.get_tenant_or_404(tenant_id)
 
         try:
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
@@ -1013,8 +1207,7 @@ def create_app(
         Seçilen sözleşmenin tüm maddelerini ve ham Markdown metnini döndürür.
         download=true verilirse .md dosyası olarak indirilebilir yanıt üretir.
         """
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        runtime.get_tenant_or_404(tenant_id)
 
         try:
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
@@ -1081,8 +1274,7 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """Canlı sunumda stok düşürme simülasyonu yaparak ürünü kritik eşiğe indirir."""
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        runtime.get_tenant_or_404(tenant_id)
 
         try:
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
@@ -1120,8 +1312,7 @@ def create_app(
         Kurumsal Satın Alma Emri (Purchase Order - PO) belgesini yazdırılabilir /
         PDF olarak kaydedilebilir resmi A4 HTML formatında üretir.
         """
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        tenant_info = runtime.get_tenant_or_404(tenant_id)
 
         try:
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
@@ -1140,7 +1331,7 @@ def create_app(
 
         product = runtime.repo.get_product(tenant_id=tenant_id, product_id=order.product_id)
         product_name = product.name if product is not None else order.product_id
-        tenant_name = TENANT_CATALOG[tenant_id]["name"]
+        tenant_name = tenant_info["name"]
 
         esc_order_id = html.escape(order.order_id)
         esc_tenant_name = html.escape(tenant_name)
@@ -1237,10 +1428,10 @@ def create_app(
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
         """Açık bir siparişi teslim alındı ('delivered') olarak kapatır ve stoğu artırır."""
-        if tenant_id not in TENANT_CATALOG:
-            raise HTTPException(status_code=404, detail=f"Bilinmeyen şirket: '{tenant_id}'")
+        runtime.get_tenant_or_404(tenant_id)
 
         try:
+            session = runtime.get_valid_session(authorization)
             ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
             authorize_tenant_action(
                 context=ctx,
@@ -1248,6 +1439,24 @@ def create_app(
                 resource_tenant_id=tenant_id,
                 resource_label="mal kabul işlemi",
             )
+            # Görevler Ayrılığı (SoD): Siparişi başlatan kişi mal kabul YAPAMAZ!
+            # Yalnızca DEMO_MODE=true iken tek-admin demo akışı istisnadır.
+            origin_session = next(
+                (
+                    s for s in runtime.sessions.values()
+                    if s.get("tenant_id") == tenant_id
+                    and (s.get("logistics_order") or {}).get("order_id") == order_id
+                ),
+                None,
+            )
+            if (
+                origin_session is not None
+                and origin_session.get("initiated_by_username") == session["user_id"]
+                and not (runtime.demo_mode and session["base_role"] == "admin")
+            ):
+                raise PermissionError(
+                    "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız siparişin mal kabulünü yapamazsınız!"
+                )
             updated_order = runtime.repo.receive_purchase_order(
                 tenant_id=tenant_id,
                 order_id=order_id,
@@ -1264,11 +1473,16 @@ def create_app(
 
     @app.post("/api/eval/run")
     def run_eval_endpoint(authorization: Optional[str] = Header(default=None)) -> dict:
-        """Geçerli oturumla Eval karnesini canlı çalıştırıp döndürür."""
+        """Geçerli oturumla Eval karnesini canlı çalıştırıp döndürür (yalnızca admin)."""
         try:
-            runtime.resolve_context(authorization)
+            ctx = runtime.resolve_context(authorization)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if ctx.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="RBAC Yetki İhlali: Değerlendirme paketi yalnızca 'admin' rolüne açıktır.",
+            )
         report = run_evaluation_suite(contracts_dir=runtime.settings.contracts_dir)
         return {
             "report": report.model_dump(),
