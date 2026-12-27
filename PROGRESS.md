@@ -68,7 +68,7 @@
     - [x] **Gap 4:** `#pendingApprovalsPanel` altına `18px` boşluk eklendi.
     - Kopya DB (`ui_verify_p3a_gaps.db`) ve `http://127.0.0.1:8093` üzerinde gerçek tarayıcıda **7/7 PASS** doğrulandı; geçici sunucu kapatıldı.
   - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **112 passed in 56.62s** (109 önceki + 3 yeni Parça 3A gap testi).
-- [x] **Parça 3B** *(TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)*:
+- [x] **Parça 3B** *(ONAYLANDI & COMMIT EDİLDİ — `56468d1`)*:
   - [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py): `ApprovalDecisionRequest` modeline `selected_supplier_id`, `override_reason`, `expected_grand_total` eklendi.
   - Alternatif tedarikçi seçiminde gerekçe sunucuda zorunlu (`400`); yalnızca uygun adaylar (`selected`/`alternative`) seçilebiliyor; teklif geçerliliği, para birimi (`TRY`), MOQ, sözleşme indirimi, bütçe, ihtiyaç miktarı ve ekrandaki toplam tutar (`expected_grand_total`, uyuşmazlıkta `409` — sipariş oluşturulmaz, talep açık kalır) yeniden doğrulanıyor.
   - Seçilen tedarikçi LangGraph state (`graph.update_state`), `purchase_orders` ve `audit_events` (`supplier_changed`) kayıtlarına işleniyor; ilk öneri `original_recommendation` ve karar geçmişinde korunuyor.
@@ -96,8 +96,23 @@
     - [x] **Gap 3 (Saat dilimi):** DB'de UTC korundu; [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) (`formatDateTimeTR` / `formatDateTR`, `app.js?v=9`) ve [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) (`_format_istanbul_datetime_tr` / `_format_date_tr`, PO belgesi dahil) tüm tarihleri `Europe/Istanbul` saatinde **`DD.MM.YYYY HH:MM`** biçiminde gösteriyor (`27.12.2026 17:00`, `28.12.2026 01:30`).
     - [x] **Gap 4 (Değişen alternatif teklif):** [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) içinde `_cancel_stale_workflow` yardımcı fonksiyonu ile alternatif tedarikçinin teklifi kayıp, süresi dolmuş, TL dışı, MOQ altı, bütçe dışı veya fiyat/teslim/indirim değişmiş olduğunda eski talep `cancelled` olarak kapatılıp `409` dönüyor; kullanıcı hemen yeni karşılaştırma başlatabiliyor. *(Yalnızca ekrandaki `expected_grand_total` uyuşmadığında ve DB güncel olduğunda talep açık kalır.)*
     - [x] **Gap 5 (`.gitignore`):** `data/*.db-shm` ve `data/*.db-wal` eklendi.
-- [ ] **Parça 3C** — Telefon uyumluluğu (`375px`) + 4 rolle son tarayıcı doğrulaması
-- [ ] Phase 4 — Gerçekçi demo verisi (AdventureWorks)
+- [x] **Parça 3C** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase3c): phone layout, accessibility and recovery`)*:
+  - **Otomatik kurtarma (3B kalan iş):** [repository.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/repository.py) (`list_awaiting_workflows_with_existing_po`, `complete_workflow_session_and_audit`) ve [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) (`AppRuntime.recover_completed_workflow` / `recover_all_completed_workflows`): PO'su zaten oluşmuş ama `starting`/`awaiting_approval` kalmış oturumlar hem sunucu açılışında hem `GET /api/tenants/{tenant_id}/dashboard` yüklenirken tek `BEGIN IMMEDIATE` transaction'ıyla idempotent şekilde `completed` yapılır (çift `supplier_changed` veya çift `workflow_approved`/`workflow_recovered_completed` yazılmaz).
+  - **Self-deadlock düzeltmesi:** Tam test paketinde yakalanan `test_2b_gap3` kilitlenmesi nedeniyle `AppRuntime._decision_locks` `threading.Lock` yerine `threading.RLock` yapıldı.
+  - **Telefon (`375px`), erişilebilirlik ve tema:** [index.html](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/index.html), [styles.css](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/styles.css) (`?v=7`), [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) (`?v=11`):
+    - `<= 768px` ekranlarda katlanabilir mobil menü (`Menü ☰`, varsayılan kapalı) — onay yetkilisi girişte doğrudan bekleyen onay kartını görür (`top=136.85px`).
+    - Tüm sayfalarda yatay sayfa taşması yok; `375px` ekranlarda **Karar Geçmişi** (`/history`) yana kaydırmadan tüm gerekçeyi gösteren kart düzenine geçer (`data-label`).
+    - Tüm mobil dokunma hedefleri en az `44px`; onay penceresi `100dvh` kullanır ve alt buton çubuğu (`.modal-footer`) klavye açıkken (`375x480`) ulaşılabilir kalır.
+    - `:focus-visible` klavye odağı, `.contract-card` `Enter`/`Space`, `Escape` kapama, açık tema kontrastı ve `input[type="email"]`/`password` ortak stili.
+    - **Güvenlik & Sade Giriş:** Her başarılı girişte, çıkışta ve `401` oturum düşümünde `clearSensitiveFormFields()` ile login, zorunlu şifre ve geçici şifre alanları temizlenir; tüm giriş alanlarında doğru `autocomplete` nitelikleri (`username`, `current-password`, `new-password`, `off`) vardır. `DEMO_MODE=false` iken giriş ekranı tek sütunlu (`.login-card.single-col`) ve sade Türkçedir (`RBAC`, `jüri sunumu`, demo mail placeholder yalnızca `DEMO_MODE=true` iken gösterilir). `.sidebar .brand-tag` daraltıldı (mobilde `#loginSubtitle` görünür).
+  - **Güncellenen testler (davranış değişikliği / atomik metod kancası):**
+    - `tests/test_phase3b_crash_recovery.py::test_crash_after_override_po_written_recovers_real_decision` (açılışta otomatik `completed`, tekrar karar `409`, `before_session_saved` kancası `complete_workflow_session_and_audit`).
+    - `tests/test_phase3b_crash_recovery.py::test_two_process_race_approve_vs_reject_approve_wins` (`complete_workflow_session_and_audit` kancası + tam `1` tamamlama olayı kontrolü).
+    - `tests/test_phase3b_supplier_override_and_history.py::test_3b_gap2_crash_after_override_order_recovers_real_supplier_total_approver_and_reason` (`complete_workflow_session_and_audit` kancası).
+  - **Yeni test dosyası:** [test_phase3c_auto_recovery.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase3c_auto_recovery.py) (5/5 pass).
+  - **Gerçek tarayıcı doğrulaması (`http://127.0.0.1:8095`, `DEMO_MODE=false`):** `375x812`, `375x480` ve `1440x900` ekranlarda 4 rol + zorunlu şifre ekranı, açık/koyu tema, odak halkası, çıkış sonrası boşalan şifre/e-posta alanları, sade tek sütunlu giriş ve `375px` history kartları doğrulandı (`0` konsol/HTTP hatası); geçici sunucu kapatıldı.
+  - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **143 passed in 258.80s (0:04:18)**.
+- [ ] Phase 4 — Gerçekçi demo verisi (AdventureWorks) — *plan hazır, onay bekleniyor*
 - [ ] Phase 5 — Dürüst AI değerlendirmesi
 
 ## Nasıl Devam Edilir?

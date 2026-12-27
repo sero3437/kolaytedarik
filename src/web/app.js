@@ -155,6 +155,9 @@ const els = {
   lockedUserText: document.getElementById("lockedUserText"),
   logoutBtn: document.getElementById("logoutBtn"),
   loginOverlay: document.getElementById("loginOverlay"),
+  loginCard: document.getElementById("loginCard"),
+  loginSubtitle: document.getElementById("loginSubtitle"),
+  loginDesc: document.getElementById("loginDesc"),
   loginForm: document.getElementById("loginForm"),
   loginUsername: document.getElementById("loginUsername"),
   loginPassword: document.getElementById("loginPassword"),
@@ -244,7 +247,16 @@ const els = {
   historyTableBody: document.getElementById("historyTableBody"),
   historyFilterSelect: document.getElementById("historyFilterSelect"),
   refreshHistoryBtn: document.getElementById("refreshHistoryBtn"),
+  appShell: document.querySelector(".app-shell"),
+  mobileMenuToggleBtn: document.getElementById("mobileMenuToggleBtn"),
 };
+
+function setMobileMenuOpen(open) {
+  if (!els.appShell || !els.mobileMenuToggleBtn) return;
+  els.appShell.classList.toggle("mobile-menu-open", Boolean(open));
+  els.mobileMenuToggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  els.mobileMenuToggleBtn.textContent = open ? "Kapat ✕" : "Menü ☰";
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -363,6 +375,23 @@ function applyAuthSession(sessionData) {
   updateSidebarIdentity();
 }
 
+function clearSensitiveFormFields() {
+  if (els.loginUsername) els.loginUsername.value = "";
+  if (els.loginPassword) els.loginPassword.value = "";
+  if (els.loginError) {
+    els.loginError.textContent = "";
+    els.loginError.classList.add("hidden");
+  }
+  if (els.forceCurrentPassword) els.forceCurrentPassword.value = "";
+  if (els.forceNewPassword) els.forceNewPassword.value = "";
+  if (els.forceConfirmPassword) els.forceConfirmPassword.value = "";
+  if (els.forcePasswordError) {
+    els.forcePasswordError.textContent = "";
+    els.forcePasswordError.classList.add("hidden");
+  }
+  hideTempPasswordBox();
+}
+
 function clearAuthSession() {
   state.token = null;
   state.baseRole = null;
@@ -373,7 +402,7 @@ function clearAuthSession() {
   state.historyEvents = [];
   localStorage.removeItem("procureai_token");
   localStorage.removeItem("procureai_session");
-  hideTempPasswordBox();
+  clearSensitiveFormFields();
   if (els.usersTableBody) {
     els.usersTableBody.innerHTML = "";
   }
@@ -384,6 +413,7 @@ function clearAuthSession() {
     els.forcePasswordOverlay.classList.add("hidden");
   }
   els.loginOverlay.classList.remove("hidden");
+  setMobileMenuOpen(false);
   if (state.route === "/users" || state.route === "/eval" || state.route === "/history") {
     state.route = "/";
     if (window.location.pathname !== "/") {
@@ -534,6 +564,24 @@ async function initHealthAndDemoMode() {
     state.demoMode = false;
   }
   els.demoAccountsPanel.classList.toggle("hidden", !state.demoMode);
+  if (els.loginCard) {
+    els.loginCard.classList.toggle("single-col", !state.demoMode);
+  }
+  if (els.loginSubtitle) {
+    els.loginSubtitle.textContent = state.demoMode
+      ? "Rol Tabanlı Demo Girişi"
+      : "Güvenli Kullanıcı Girişi";
+  }
+  if (els.loginDesc) {
+    els.loginDesc.textContent = state.demoMode
+      ? "Normal kullanıcılar yalnızca kendi rolüyle işlem yapar. Demo yönetici hesabıyla sunum için roller arasında geçiş yapabilirsiniz."
+      : "Devam etmek için şirket e-posta adresiniz ve şifrenizle giriş yapın.";
+  }
+  if (els.loginUsername) {
+    els.loginUsername.placeholder = state.demoMode
+      ? "ör. alpha.admin@example.com"
+      : "ornek@sirket.com";
+  }
   els.loginPasswordLabel.textContent = state.demoMode ? "Şifre (Demo: 1234)" : "Şifre";
   if (state.demoMode) {
     await loadDemoAccounts().catch(() => {});
@@ -572,6 +620,7 @@ async function performLogin(email, password, quickLogin = false) {
       throw new Error(data.detail || "Giriş başarısız.");
     }
     state.activeThreadId = null;
+    clearSensitiveFormFields();
     applyAuthSession(data);
     clearAlert();
     if (state.mustChangePassword) {
@@ -651,6 +700,7 @@ function navigateTo(route, push = true) {
   } else if (target === "/users" && state.role === "admin") {
     loadUsers().catch((e) => showAlert(e.message, "error"));
   }
+  setMobileMenuOpen(false);
 }
 
 async function loadDashboard() {
@@ -1219,7 +1269,7 @@ async function loadContracts() {
   els.contractsGrid.innerHTML = data.contracts
     .map(
       (c) => `
-      <div class="contract-card" data-contract-id="${escapeHtml(c.contract_id)}">
+      <div class="contract-card" data-contract-id="${escapeHtml(c.contract_id)}" tabindex="0" role="button" aria-label="${escapeHtml(c.contract_id)} sözleşmesini aç">
         <div class="contract-card-head">
           <div>
             <strong>${escapeHtml(c.contract_id)}</strong>
@@ -1239,6 +1289,12 @@ async function loadContracts() {
 
   document.querySelectorAll(".contract-card").forEach((card) => {
     card.addEventListener("click", () => openContractModal(card.dataset.contractId));
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openContractModal(card.dataset.contractId);
+      }
+    });
   });
 
   if (!q) {
@@ -1525,11 +1581,11 @@ function renderHistoryTable() {
       }
       return `
         <tr>
-          <td class="muted" style="white-space:nowrap;">${escapeHtml(dateStr)}</td>
-          <td>${historyBadgeHtml(ev.action, ev.action_label)}</td>
-          <td><strong>${escapeHtml(ev.product_name || "—")}</strong></td>
-          <td>${escapeHtml(ev.actor_name || "Sistem")}</td>
-          <td>${detailParts.join("")}</td>
+          <td data-label="Tarih" class="muted" style="white-space:nowrap;">${escapeHtml(dateStr)}</td>
+          <td data-label="İşlem">${historyBadgeHtml(ev.action, ev.action_label)}</td>
+          <td data-label="Ürün"><strong>${escapeHtml(ev.product_name || "—")}</strong></td>
+          <td data-label="İşlemi Yapan">${escapeHtml(ev.actor_name || "Sistem")}</td>
+          <td data-label="Detay / Gerekçe">${detailParts.join("")}</td>
         </tr>`;
     })
     .join("");
@@ -1774,6 +1830,7 @@ if (els.forcePasswordForm) {
         body: JSON.stringify({ current_password: curPw, new_password: newPw }),
       });
       els.forcePasswordForm.reset();
+      clearSensitiveFormFields();
       state.userId = null;
   state.mustChangePassword = false;
       const saved = JSON.parse(localStorage.getItem("procureai_session") || "{}");
@@ -1789,10 +1846,19 @@ if (els.forcePasswordForm) {
     }
   });
 }
+if (els.mobileMenuToggleBtn) {
+  els.mobileMenuToggleBtn.addEventListener("click", () => {
+    const isOpen = els.appShell?.classList.contains("mobile-menu-open");
+    setMobileMenuOpen(!isOpen);
+  });
+}
+
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    closeConfirmDecisionModal();
     closeContractModal();
     closePoModal();
+    setMobileMenuOpen(false);
   }
 });
 

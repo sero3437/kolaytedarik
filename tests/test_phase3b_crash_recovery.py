@@ -68,12 +68,9 @@ elif kill_point == "after_po_written":
         return res
     repo.create_purchase_order = kill_after_po
 elif kill_point == "before_session_saved":
-    real_save = repo.save_workflow_session
     def kill_before_completed(*args, **kwargs):
-        if kwargs.get("status") == "completed":
-            os._exit(99)
-        return real_save(*args, **kwargs)
-    repo.save_workflow_session = kill_before_completed
+        os._exit(99)
+    repo.complete_workflow_session_and_audit = kill_before_completed
 
 payload = {"decision": "approved", "expected_grand_total": float(expected_total)}
 if mode == "override":
@@ -234,19 +231,20 @@ def test_crash_after_override_po_written_recovers_real_decision(tmp_path: Path, 
 
     _run_kill(db_path, chroma_dir, kill_point, "override", tid, ap1_tok, "SUP-A2", reason_text, alt["grand_total"])
 
+    # Çökme anında doğrudan DB'ye bak: PO var, oturum henüz awaiting_approval
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM purchase_orders WHERE tenant_id = 'tenant_alpha'").fetchone()[0] == 1
+        assert conn.execute("SELECT status FROM workflow_sessions WHERE thread_id = ?", (tid,)).fetchone()[0] == "awaiting_approval"
+    finally:
+        conn.close()
+
+    # Parça 3C kuralı: Sunucu açılışında PO'su yazılmış oturum otomatik 'completed' olarak kurtarılır
     app2 = _restart_app(db_path, chroma_dir)
     repo2 = app2.state.runtime.repo
     assert len(repo2.list_purchase_orders("tenant_alpha")) == 1
-    assert repo2.get_workflow_session(tid)["status"] == "awaiting_approval"
-
-    client2 = TestClient(app2)
-    rec_res = client2.post(
-        f"/api/workflows/{tid}/decision",
-        json={"decision": "approved"},
-        headers={"Authorization": f"Bearer {ap2_tok}"},
-    )
-    assert rec_res.status_code == 200, rec_res.text
-    body = rec_res.json()
+    body = repo2.get_workflow_session(tid)
     assert body["status"] == "completed"
     assert body["logistics_order"]["supplier_id"] == "SUP-A2"
     assert body["logistics_order"]["grand_total"] == alt["grand_total"]
@@ -254,8 +252,19 @@ def test_crash_after_override_po_written_recovers_real_decision(tmp_path: Path, 
     assert body["original_recommendation"]["selected_supplier_id"] == "SUP-A1"
     assert body["approved_by_user_id"] == ap1["user_id"]
 
+    # Otomatik tamamlanmış talebe tekrar karar gönderilmesi 409 ile reddedilir (çift kayıt oluşmaz)
+    client2 = TestClient(app2)
+    dup_res = client2.post(
+        f"/api/workflows/{tid}/decision",
+        json={"decision": "approved"},
+        headers={"Authorization": f"Bearer {ap2_tok}"},
+    )
+    assert dup_res.status_code == 409, dup_res.text
+
     events = client2.get("/api/tenants/tenant_alpha/history", headers={"Authorization": f"Bearer {ap2_tok}"}).json()["events"]
-    chg = next(e for e in events if e["action"] == "supplier_changed")
+    chg_list = [e for e in events if e["action"] == "supplier_changed"]
+    assert len(chg_list) == 1
+    chg = chg_list[0]
     assert chg["actor_name"] == "Birinci Müdür"
     assert chg["details"]["selected_supplier_name"] == "Hızlı Elektronik Ltd."
     assert reason_text in chg["reason"]
@@ -512,16 +521,15 @@ import src.api.app as app_module
 
 db_path, chroma_dir, tid, token, expected_total, entered_file, go_file = sys.argv[1:8]
 app = app_module.create_app(db_path=db_path, contracts_dir="data/contracts", chroma_persist_dir=chroma_dir, demo_mode=False)
-real_save = app.state.runtime.repo.save_workflow_session
-def paused_save(*args, **kwargs):
-    if kwargs.get("status") == "completed":
-        Path(entered_file).write_text("ready", encoding="utf-8")
-        for _ in range(200):
-            if Path(go_file).exists():
-                break
-            time.sleep(0.05)
-    return real_save(*args, **kwargs)
-app.state.runtime.repo.save_workflow_session = paused_save
+real_complete = app.state.runtime.repo.complete_workflow_session_and_audit
+def paused_complete(*args, **kwargs):
+    Path(entered_file).write_text("ready", encoding="utf-8")
+    for _ in range(200):
+        if Path(go_file).exists():
+            break
+        time.sleep(0.05)
+    return real_complete(*args, **kwargs)
+app.state.runtime.repo.complete_workflow_session_and_audit = paused_complete
 
 res = TestClient(app).post(
     f"/api/workflows/{tid}/decision",
@@ -560,5 +568,6 @@ print(json.dumps({"status": res.status_code, "text": res.text}))
     assert len(app_b.state.runtime.repo.list_purchase_orders("tenant_alpha")) == 1
     events = client_b.get("/api/tenants/tenant_alpha/history", headers={"Authorization": f"Bearer {ap2_tok}"}).json()["events"]
     actions = [e["action"] for e in events]
-    assert "workflow_approved" in actions
+    done_events = [a for a in actions if a in ("workflow_approved", "workflow_recovered_completed")]
+    assert len(done_events) == 1, f"Tamamlama olayı tam 1 kez olmalı: {actions}"
     assert "workflow_rejected" not in actions

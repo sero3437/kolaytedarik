@@ -25,12 +25,12 @@ html[data-theme="light"] {
   --border: #cbd5e1;
   --text: #0f172a;
   --text-muted: #475569;
-  --accent: #0284c7;
+  --accent: #0369a1;
   --accent-strong: #0369a1;
-  --indigo: #4f46e5;
-  --success: #16a34a;
-  --warning: #d97706;
-  --danger: #dc2626;
+  --indigo: #4338ca;
+  --success: #15803d;
+  --warning: #b45309;
+  --danger: #b91c1c;
   --purple: #7e22ce;
   --shadow: 0 6px 22px rgba(15, 23, 42, 0.08);
 }
@@ -68,10 +68,29 @@ body {
 .sidebar-brand {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   padding: 6px 10px 20px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 16px;
+}
+
+.brand-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mobile-menu-toggle {
+  display: none;
+}
+
+.sidebar-menu-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
 }
 
 .brand-logo {
@@ -224,6 +243,8 @@ body {
 
 select,
 input[type="text"],
+input[type="email"],
+input[type="password"],
 textarea {
   background: var(--bg-soft);
   color: var(--text);
@@ -232,12 +253,26 @@ textarea {
   padding: 7px 10px;
   font-size: 13px;
   outline: none;
+  max-width: 100%;
 }
 
 select:focus,
 input[type="text"]:focus,
+input[type="email"]:focus,
+input[type="password"]:focus,
 textarea:focus {
   border-color: var(--accent);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+.contract-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .toggle-pill {
@@ -446,6 +481,8 @@ th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
 /* --- LOGIN OVERLAY --- */
 .login-overlay { position: fixed; inset: 0; z-index: 80; background: rgba(4, 7, 15, 0.86); backdrop-filter: blur(8px); display: grid; place-items: center; padding: 20px; }
 .login-card { width: min(920px, 100%); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow); display: grid; grid-template-columns: 1fr 1.25fr; overflow: hidden; }
+.login-card.single-col { max-width: 460px; grid-template-columns: 1fr; }
+.login-card.single-col .login-left { border-right: none; }
 .login-left { padding: 28px; border-right: 1px solid var(--border); }
 .login-right { padding: 28px; background: var(--bg-soft); }
 .login-right h3 { margin: 0 0 4px; font-size: 15px; }
@@ -619,4 +656,309 @@ th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
 .history-change-note {
   margin-bottom: 4px;
   font-weight: 600;
+}
+
+.temp-pw-code {
+  font-size: 15px;
+  user-select: all;
+  padding: 2px 6px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+}
+
+.modal-footer {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding: 12px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+/* --- PARÇA 3C: TELEFON UYUMLULUĞU (<= 768px / 375px), MASAÜSTÜ (1440px) DEĞİŞMEZ --- */
+@media (max-width: 768px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 100dvh;
+  }
+
+  .sidebar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: auto;
+    padding: 8px 12px;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar-brand {
+    padding: 0;
+    border-bottom: none;
+    margin-bottom: 0;
+  }
+
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    font-size: 16px;
+    flex-shrink: 0;
+  }
+
+  .sidebar .brand-tag {
+    display: none;
+  }
+
+  .mobile-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 8px 14px;
+    flex-shrink: 0;
+  }
+
+  .sidebar-menu-content {
+    display: none;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    margin-top: 10px;
+  }
+
+  .app-shell.mobile-menu-open .sidebar-menu-content {
+    display: flex;
+  }
+
+  .topbar {
+    position: static;
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .page-heading h1 {
+    font-size: 16px;
+  }
+
+  .page-heading p {
+    font-size: 11.5px;
+  }
+
+  .controls {
+    display: none;
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .app-shell.mobile-menu-open .controls {
+    display: flex;
+  }
+
+  .admin-controls {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .content {
+    padding: 12px 12px 28px;
+    min-width: 0;
+  }
+
+  .panel {
+    padding: 14px 12px;
+    border-radius: 12px;
+    min-width: 0;
+  }
+
+  .panel-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .stats-row,
+  .stats-row-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .approval-hero-card {
+    padding: 12px;
+  }
+
+  .approval-facts-grid,
+  .tradeoff-row,
+  .hitl-grid,
+  .trace-summary,
+  .contracts-grid,
+  .demo-accounts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .approval-actions-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .approval-actions-bar > div {
+    width: 100%;
+    display: grid !important;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .supplier-override-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .supplier-override-select,
+  #historyFilterSelect,
+  .rag-search-bar input[type="text"],
+  .user-role-select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  #createUserForm {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #createUserForm > .control-group {
+    min-width: 0 !important;
+    width: 100%;
+  }
+
+  .table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .table-wrap table {
+    min-width: 560px;
+  }
+
+  /* 375px Karar Geçmişi: Yana kaydırmadan tüm gerekçeyi gösteren kart düzeni */
+  #page-history .table-wrap {
+    overflow-x: visible;
+  }
+
+  #page-history .table-wrap table {
+    min-width: 0;
+    width: 100%;
+    display: block;
+  }
+
+  #page-history .table-wrap thead {
+    display: none;
+  }
+
+  #page-history .table-wrap tbody,
+  #page-history .table-wrap tr,
+  #page-history .table-wrap td {
+    display: block;
+    width: 100%;
+  }
+
+  #page-history .table-wrap tr {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+
+  #page-history .table-wrap td {
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    padding: 6px 0;
+    white-space: normal !important;
+    word-break: break-word;
+  }
+
+  #page-history .table-wrap td:last-child {
+    border-bottom: none;
+  }
+
+  #page-history .table-wrap td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+  }
+
+  .btn,
+  .btn-sm,
+  .chip-btn,
+  .nav-item,
+  .demo-account-btn,
+  .toggle-pill,
+  select,
+  input[type="text"],
+  input[type="email"],
+  input[type="password"] {
+    min-height: 44px;
+    font-size: 15px;
+  }
+
+  .nav-item {
+    padding: 10px 12px;
+  }
+
+  .btn-sm {
+    padding: 8px 12px;
+  }
+
+  .login-overlay {
+    padding: 12px;
+    align-items: flex-start;
+    overflow-y: auto;
+    max-height: 100dvh;
+  }
+
+  .login-card {
+    margin: auto 0;
+    border-radius: 14px;
+  }
+
+  .login-left,
+  .login-right {
+    padding: 18px 16px;
+  }
+
+  .modal {
+    padding: 10px;
+    align-items: flex-end;
+    max-height: 100dvh;
+  }
+
+  .modal-card {
+    max-height: calc(100dvh - 20px);
+    width: 100%;
+    border-radius: 14px;
+  }
+
+  .modal-header {
+    padding: 12px 14px;
+  }
+
+  .modal-body {
+    padding: 12px 14px;
+  }
+
+  .modal-footer {
+    padding: 10px 14px;
+  }
+
+  .modal-footer .btn {
+    flex: 1;
+  }
 }

@@ -285,18 +285,251 @@ class AppRuntime:
         self.sessions: dict[str, dict] = {}
         # IP ve email+IP bazlı başarısız giriş deneme zaman damgaları (rate limiting)
         self._login_attempts: dict[str, list[float]] = {}
-        # Eşzamanlı onay yarışını (race condition) engelleyen thread_id bazlı kilitler
-        self._decision_locks: dict[str, threading.Lock] = {}
+        # Eşzamanlı onay yarışını engelleyen re-entrant thread_id kilitleri (kurtarma çağrısı kilitlenmesin)
+        self._decision_locks: dict[str, threading.RLock] = {}
         # Eşzamanlı workflow/start çağrıları için (tenant_id, product_id) atomik rezervasyon kümesi
         self._in_flight_starts: set[tuple[str, str]] = set()
         self._locks_guard = threading.Lock()
+        # Sunucu açılışında PO'su yazılmış ama awaiting_approval kalmış çökme artıklarını tamamla
+        self.recover_all_completed_workflows()
 
-    def get_decision_lock(self, thread_id: str) -> threading.Lock:
-        """Aynı thread_id için gelen eşzamanlı onay isteklerini atomik sıraya koyar."""
+    def recover_completed_workflow(
+        self,
+        tenant_id: str,
+        thread_id: str,
+        already_created_po,
+        fallback_actor_user_id: Optional[str] = None,
+    ) -> Optional[dict]:
+        """
+        PO'su veritabanına zaten yazılmış ama oturumu henüz 'completed' olmamış iş akışını
+        gerçek tedarikçi, tutar, onaylayan ve override gerekçesiyle idempotent tamamlar.
+        """
+        with self.get_decision_lock(thread_id):
+            existing = self.repo.get_workflow_session(thread_id) or self.sessions.get(thread_id)
+            if existing is not None and existing.get("status") == "completed":
+                return existing
+
+            use_live = bool(existing and existing.get("mode") == "live_gemini")
+            graph_values: dict = {}
+            try:
+                rec_graph = self.get_graph(use_live_llm=use_live)
+                snap = rec_graph.get_state({"configurable": {"thread_id": thread_id}})
+                graph_values = dict(snap.values or {})
+            except Exception:
+                graph_values = {}
+
+            graph_rec = graph_values.get("recommendation")
+            graph_rec_dict = (
+                graph_rec.model_dump()
+                if hasattr(graph_rec, "model_dump")
+                else (dict(graph_rec) if isinstance(graph_rec, dict) else None)
+            )
+            graph_app = graph_values.get("approval")
+            graph_app_dict = (
+                graph_app.model_dump()
+                if hasattr(graph_app, "model_dump")
+                else (dict(graph_app) if isinstance(graph_app, dict) else None)
+            )
+
+            pending_ov = existing.get("pending_override") if existing is not None else None
+            if (
+                isinstance(pending_ov, dict)
+                and pending_ov.get("selected_supplier_id") != already_created_po.supplier_id
+            ):
+                pending_ov = None
+
+            initiator_uid = (
+                already_created_po.initiated_by_user_id
+                or (
+                    existing.get("initiated_by_user_id") or existing.get("initiated_by_username")
+                    if existing is not None
+                    else None
+                )
+            )
+            approver_uid = (
+                already_created_po.approved_by_user_id
+                or (graph_app_dict or {}).get("approver_user_id")
+                or (pending_ov or {}).get("approver_user_id")
+                or fallback_actor_user_id
+            )
+            override_reason_text = (
+                (graph_app_dict or {}).get("override_reason")
+                or (pending_ov or {}).get("reason")
+                or (graph_app_dict or {}).get("comment")
+                or ""
+            )
+
+            orig_rec = None
+            if existing is not None:
+                if existing.get("original_recommendation"):
+                    orig_rec = dict(existing["original_recommendation"])
+                elif (
+                    existing.get("recommendation")
+                    and existing["recommendation"].get("selected_supplier_id") != already_created_po.supplier_id
+                ):
+                    orig_rec = dict(existing["recommendation"])
+
+            # Gerçek tedarikçi adını graph state -> pending_override -> compared_suppliers -> quotes sırasıyla bul
+            real_sup_name = already_created_po.supplier_id
+            if graph_rec_dict and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id:
+                real_sup_name = graph_rec_dict.get("selected_supplier_name") or real_sup_name
+            elif pending_ov and pending_ov.get("selected_supplier_name"):
+                real_sup_name = pending_ov["selected_supplier_name"]
+            else:
+                comp_hit = next(
+                    (
+                        c for c in ((orig_rec or (existing or {}).get("recommendation") or {}).get("compared_suppliers") or [])
+                        if c.get("supplier_id") == already_created_po.supplier_id
+                    ),
+                    None,
+                )
+                if comp_hit and comp_hit.get("supplier_name"):
+                    real_sup_name = comp_hit["supplier_name"]
+                else:
+                    q_hit = next(
+                        (
+                            q for q in self.repo.get_supplier_quotes(tenant_id, already_created_po.product_id)
+                            if q.supplier_id == already_created_po.supplier_id
+                        ),
+                        None,
+                    )
+                    if q_hit is not None:
+                        real_sup_name = q_hit.supplier_name
+
+            if (
+                graph_rec_dict
+                and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id
+                and abs(
+                    float((graph_rec_dict.get("cost_breakdown") or {}).get("grand_total") or 0.0)
+                    - already_created_po.grand_total
+                ) <= 0.01
+            ):
+                recovered_rec = graph_rec_dict
+            elif orig_rec is not None or (existing and existing.get("recommendation")):
+                base_rec = dict(orig_rec or existing["recommendation"])
+                base_cost = dict(base_rec.get("cost_breakdown") or {})
+                base_cost["grand_total"] = already_created_po.grand_total
+                base_cost["currency"] = already_created_po.currency
+                base_rec.update(
+                    {
+                        "selected_supplier_id": already_created_po.supplier_id,
+                        "selected_supplier_name": real_sup_name,
+                        "cost_breakdown": base_cost,
+                    }
+                )
+                recovered_rec = base_rec
+            else:
+                recovered_rec = None
+
+            recovered = dict(existing) if existing is not None else {
+                "thread_id": thread_id,
+                "tenant_id": tenant_id,
+                "product_id": already_created_po.product_id,
+                "mode": "offline",
+            }
+            recovered.pop("pending_override", None)
+            recovered.update(
+                {
+                    "status": "completed",
+                    "current_step": "order_created",
+                    "logistics_order": already_created_po.model_dump(),
+                    "initiated_by_user_id": initiator_uid,
+                    "initiated_by_username": initiator_uid,
+                    "approved_by_user_id": approver_uid,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            if recovered_rec is not None:
+                recovered["recommendation"] = recovered_rec
+            if orig_rec is not None:
+                recovered["original_recommendation"] = orig_rec
+            if graph_app_dict is not None:
+                recovered["approval"] = graph_app_dict
+            elif pending_ov is not None:
+                recovered["approval"] = ApprovalDecision(
+                    status="approved",
+                    approver_name=pending_ov.get("approver_name") or "Yetkili",
+                    approver_user_id=approver_uid,
+                    comment=override_reason_text or None,
+                    override_reason=override_reason_text or None,
+                    approved_supplier_id=already_created_po.supplier_id,
+                    approved_grand_total=already_created_po.grand_total,
+                ).model_dump()
+
+            events_to_write: list[dict] = []
+            if orig_rec is not None and orig_rec.get("selected_supplier_id") != already_created_po.supplier_id:
+                events_to_write.append(
+                    {
+                        "actor_user_id": approver_uid,
+                        "action": "supplier_changed",
+                        "resource_type": "workflow",
+                        "resource_id": thread_id,
+                        "reason": override_reason_text,
+                        "details": {
+                            "product_id": already_created_po.product_id,
+                            "original_supplier_id": orig_rec.get("selected_supplier_id"),
+                            "original_supplier_name": orig_rec.get("selected_supplier_name"),
+                            "original_grand_total": float((orig_rec.get("cost_breakdown") or {}).get("grand_total") or 0.0),
+                            "selected_supplier_id": already_created_po.supplier_id,
+                            "selected_supplier_name": real_sup_name,
+                            "new_grand_total": already_created_po.grand_total,
+                        },
+                    }
+                )
+            events_to_write.append(
+                {
+                    "actor_user_id": approver_uid,
+                    "action": "workflow_recovered_completed",
+                    "resource_type": "workflow",
+                    "resource_id": thread_id,
+                    "reason": "Sipariş veritabanında mevcut olduğu için oturum tamamlandı olarak kurtarıldı.",
+                    "details": {
+                        "product_id": already_created_po.product_id,
+                        "order_id": already_created_po.order_id,
+                        "supplier_name": real_sup_name,
+                        "grand_total": already_created_po.grand_total,
+                        "currency": already_created_po.currency,
+                    },
+                }
+            )
+            # Oturum tamamlama ve denetim olaylarını tek atomik DB transaction'ında yaz
+            won = self.repo.complete_workflow_session_and_audit(
+                tenant_id=tenant_id,
+                thread_id=thread_id,
+                product_id=already_created_po.product_id,
+                mode=recovered.get("mode", "offline"),
+                initiated_by_user_id=initiator_uid,
+                approved_by_user_id=approver_uid,
+                payload=recovered,
+                audit_events=events_to_write,
+            )
+            if not won:
+                latest = self.repo.get_workflow_session(thread_id)
+                if latest is not None:
+                    self.sessions[thread_id] = latest
+                    return latest
+            self.sessions[thread_id] = recovered
+            return recovered
+
+    def recover_all_completed_workflows(self, tenant_id: Optional[str] = None) -> int:
+        """PO'su zaten oluşmuş ama hâlâ bekleyen tüm oturumları otomatik tamamlar."""
+        stale_pairs = self.repo.list_awaiting_workflows_with_existing_po(tenant_id=tenant_id)
+        count = 0
+        for ws, po in stale_pairs:
+            self.recover_completed_workflow(
+                tenant_id=ws["tenant_id"],
+                thread_id=ws["thread_id"],
+                already_created_po=po,
+            )
+            count += 1
+        return count
+
+    def get_decision_lock(self, thread_id: str) -> threading.RLock:
+        """Aynı thread_id için gelen eşzamanlı onay isteklerini atomik sıraya koyar (re-entrant)."""
         with self._locks_guard:
             lock = self._decision_locks.get(thread_id)
             if lock is None:
-                lock = threading.Lock()
+                lock = threading.RLock()
                 self._decision_locks[thread_id] = lock
             return lock
 
@@ -870,6 +1103,8 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        # PO'su başka süreçte yazılmış ama oturumu henüz tamamlanmamış çökme artıklarını kapat
+        runtime.recover_all_completed_workflows(tenant_id=tenant_id)
         products = runtime.repo.list_products(tenant_id)
         all_sessions = runtime.repo.list_workflow_sessions(tenant_id)
         pending_product_ids = {
@@ -1090,202 +1325,12 @@ def create_app(
                 if already_created_po is not None and (
                     existing is None or existing.get("status") != "completed"
                 ):
-                    graph_values: dict = {}
-                    try:
-                        rec_graph = runtime.get_graph(use_live_llm=use_live)
-                        snap = rec_graph.get_state({"configurable": {"thread_id": thread_id}})
-                        graph_values = dict(snap.values or {})
-                    except Exception:
-                        graph_values = {}
-
-                    graph_rec = graph_values.get("recommendation")
-                    graph_rec_dict = (
-                        graph_rec.model_dump()
-                        if hasattr(graph_rec, "model_dump")
-                        else (dict(graph_rec) if isinstance(graph_rec, dict) else None)
-                    )
-                    graph_app = graph_values.get("approval")
-                    graph_app_dict = (
-                        graph_app.model_dump()
-                        if hasattr(graph_app, "model_dump")
-                        else (dict(graph_app) if isinstance(graph_app, dict) else None)
-                    )
-
-                    pending_ov = existing.get("pending_override") if existing is not None else None
-                    if isinstance(pending_ov, dict) and pending_ov.get("selected_supplier_id") != already_created_po.supplier_id:
-                        pending_ov = None
-
-                    initiator_uid = (
-                        already_created_po.initiated_by_user_id
-                        or (
-                            existing.get("initiated_by_user_id") or existing.get("initiated_by_username")
-                            if existing is not None
-                            else None
-                        )
-                    )
-                    approver_uid = (
-                        already_created_po.approved_by_user_id
-                        or (graph_app_dict or {}).get("approver_user_id")
-                        or (pending_ov or {}).get("approver_user_id")
-                        or session["user_id"]
-                    )
-                    override_reason_text = (
-                        (graph_app_dict or {}).get("override_reason")
-                        or (pending_ov or {}).get("reason")
-                        or (graph_app_dict or {}).get("comment")
-                        or ""
-                    )
-
-                    orig_rec = None
-                    if existing is not None:
-                        if existing.get("original_recommendation"):
-                            orig_rec = dict(existing["original_recommendation"])
-                        elif (
-                            existing.get("recommendation")
-                            and existing["recommendation"].get("selected_supplier_id") != already_created_po.supplier_id
-                        ):
-                            orig_rec = dict(existing["recommendation"])
-
-                    # Gerçek tedarikçi adını graph state -> pending_override -> compared_suppliers -> quotes sırasıyla bul
-                    real_sup_name = already_created_po.supplier_id
-                    if graph_rec_dict and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id:
-                        real_sup_name = graph_rec_dict.get("selected_supplier_name") or real_sup_name
-                    elif pending_ov and pending_ov.get("selected_supplier_name"):
-                        real_sup_name = pending_ov["selected_supplier_name"]
-                    else:
-                        comp_hit = next(
-                            (
-                                c for c in ((orig_rec or (existing or {}).get("recommendation") or {}).get("compared_suppliers") or [])
-                                if c.get("supplier_id") == already_created_po.supplier_id
-                            ),
-                            None,
-                        )
-                        if comp_hit and comp_hit.get("supplier_name"):
-                            real_sup_name = comp_hit["supplier_name"]
-                        else:
-                            q_hit = next(
-                                (
-                                    q for q in runtime.repo.get_supplier_quotes(ctx.tenant_id, already_created_po.product_id)
-                                    if q.supplier_id == already_created_po.supplier_id
-                                ),
-                                None,
-                            )
-                            if q_hit is not None:
-                                real_sup_name = q_hit.supplier_name
-
-                    if (
-                        graph_rec_dict
-                        and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id
-                        and abs(
-                            float((graph_rec_dict.get("cost_breakdown") or {}).get("grand_total") or 0.0)
-                            - already_created_po.grand_total
-                        ) <= 0.01
-                    ):
-                        recovered_rec = graph_rec_dict
-                    elif orig_rec is not None or (existing and existing.get("recommendation")):
-                        base_rec = dict(orig_rec or existing["recommendation"])
-                        base_cost = dict(base_rec.get("cost_breakdown") or {})
-                        base_cost["grand_total"] = already_created_po.grand_total
-                        base_cost["currency"] = already_created_po.currency
-                        base_rec.update(
-                            {
-                                "selected_supplier_id": already_created_po.supplier_id,
-                                "selected_supplier_name": real_sup_name,
-                                "cost_breakdown": base_cost,
-                            }
-                        )
-                        recovered_rec = base_rec
-                    else:
-                        recovered_rec = None
-
-                    recovered = dict(existing) if existing is not None else {
-                        "thread_id": thread_id,
-                        "tenant_id": ctx.tenant_id,
-                        "product_id": already_created_po.product_id,
-                        "mode": "offline",
-                    }
-                    recovered.pop("pending_override", None)
-                    recovered.update(
-                        {
-                            "status": "completed",
-                            "current_step": "order_created",
-                            "logistics_order": already_created_po.model_dump(),
-                            "initiated_by_user_id": initiator_uid,
-                            "initiated_by_username": initiator_uid,
-                            "approved_by_user_id": approver_uid,
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
-                    if recovered_rec is not None:
-                        recovered["recommendation"] = recovered_rec
-                    if orig_rec is not None:
-                        recovered["original_recommendation"] = orig_rec
-                    if graph_app_dict is not None:
-                        recovered["approval"] = graph_app_dict
-                    elif pending_ov is not None:
-                        recovered["approval"] = ApprovalDecision(
-                            status="approved",
-                            approver_name=pending_ov.get("approver_name") or "Yetkili",
-                            approver_user_id=approver_uid,
-                            comment=override_reason_text or None,
-                            override_reason=override_reason_text or None,
-                            approved_supplier_id=already_created_po.supplier_id,
-                            approved_grand_total=already_created_po.grand_total,
-                        ).model_dump()
-
-                    runtime.repo.save_workflow_session(
+                    return runtime.recover_completed_workflow(
+                        tenant_id=ctx.tenant_id,
                         thread_id=thread_id,
-                        tenant_id=ctx.tenant_id,
-                        product_id=already_created_po.product_id,
-                        status="completed",
-                        current_step="order_created",
-                        mode=recovered.get("mode", "offline"),
-                        initiated_by_user_id=initiator_uid,
-                        approved_by_user_id=approver_uid,
-                        payload=recovered,
+                        already_created_po=already_created_po,
+                        fallback_actor_user_id=session["user_id"],
                     )
-                    # Override kurtarmasında kaybolan supplier_changed denetim olayını tekrar yazmadan geri getir
-                    if orig_rec is not None and orig_rec.get("selected_supplier_id") != already_created_po.supplier_id:
-                        existing_events = runtime.repo.list_audit_events(ctx.tenant_id, limit=200)
-                        has_change_ev = any(
-                            ev.get("action") == "supplier_changed" and ev.get("resource_id") == thread_id
-                            for ev in existing_events
-                        )
-                        if not has_change_ev:
-                            runtime.repo.append_audit_event(
-                                tenant_id=ctx.tenant_id,
-                                actor_user_id=approver_uid,
-                                action="supplier_changed",
-                                resource_type="workflow",
-                                resource_id=thread_id,
-                                reason=override_reason_text,
-                                details={
-                                    "product_id": already_created_po.product_id,
-                                    "original_supplier_id": orig_rec.get("selected_supplier_id"),
-                                    "original_supplier_name": orig_rec.get("selected_supplier_name"),
-                                    "original_grand_total": float((orig_rec.get("cost_breakdown") or {}).get("grand_total") or 0.0),
-                                    "selected_supplier_id": already_created_po.supplier_id,
-                                    "selected_supplier_name": real_sup_name,
-                                    "new_grand_total": already_created_po.grand_total,
-                                },
-                            )
-                    runtime.repo.append_audit_event(
-                        tenant_id=ctx.tenant_id,
-                        actor_user_id=approver_uid,
-                        action="workflow_recovered_completed",
-                        resource_type="workflow",
-                        resource_id=thread_id,
-                        reason="Sipariş veritabanında mevcut olduğu için oturum tamamlandı olarak kurtarıldı.",
-                        details={
-                            "product_id": already_created_po.product_id,
-                            "order_id": already_created_po.order_id,
-                            "supplier_name": real_sup_name,
-                            "grand_total": already_created_po.grand_total,
-                            "currency": already_created_po.currency,
-                        },
-                    )
-                    runtime.sessions[thread_id] = recovered
-                    return recovered
 
                 # Yalnızca 'awaiting_approval' durumundaki talepler onaylanabilir veya reddedilebilir
                 if existing is not None and existing.get("status") != "awaiting_approval":
@@ -1754,52 +1799,87 @@ def create_app(
             if original_recommendation_snapshot is not None:
                 serialized["original_recommendation"] = original_recommendation_snapshot
             serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
-            runtime.repo.save_workflow_session(
-                thread_id=thread_id,
-                tenant_id=ctx.tenant_id,
-                product_id=serialized["product_id"],
-                status=serialized["status"],
-                current_step=serialized["current_step"],
-                mode=mode,
-                initiated_by_user_id=initiator_uid,
-                approved_by_user_id=session["user_id"],
-                payload=serialized,
-            )
-            if override_info is not None:
+            final_rec = serialized.get("recommendation") or {}
+            final_cost = final_rec.get("cost_breakdown") or {}
+            if payload.decision == "approved" and serialized["status"] == "completed":
+                events_to_write: list[dict] = []
+                if override_info is not None:
+                    events_to_write.append(
+                        {
+                            "actor_user_id": session["user_id"],
+                            "action": "supplier_changed",
+                            "resource_type": "workflow",
+                            "resource_id": thread_id,
+                            "reason": override_info["reason"],
+                            "details": {
+                                "product_id": override_info["product_id"],
+                                "original_supplier_id": override_info["original_supplier_id"],
+                                "original_supplier_name": override_info["original_supplier_name"],
+                                "original_grand_total": override_info["original_grand_total"],
+                                "selected_supplier_id": override_info["selected_supplier_id"],
+                                "selected_supplier_name": override_info["selected_supplier_name"],
+                                "new_grand_total": override_info["new_grand_total"],
+                            },
+                        }
+                    )
+                events_to_write.append(
+                    {
+                        "actor_user_id": session["user_id"],
+                        "action": "workflow_approved",
+                        "resource_type": "workflow",
+                        "resource_id": thread_id,
+                        "reason": payload.comment or "",
+                        "details": {
+                            "product_id": serialized["product_id"],
+                            "order_id": (serialized.get("logistics_order") or {}).get("order_id"),
+                            "supplier_name": final_rec.get("selected_supplier_name"),
+                            "grand_total": final_cost.get("grand_total"),
+                            "currency": final_cost.get("currency", "TRY"),
+                        },
+                    }
+                )
+                won = runtime.repo.complete_workflow_session_and_audit(
+                    tenant_id=ctx.tenant_id,
+                    thread_id=thread_id,
+                    product_id=serialized["product_id"],
+                    mode=mode,
+                    initiated_by_user_id=initiator_uid,
+                    approved_by_user_id=session["user_id"],
+                    payload=serialized,
+                    audit_events=events_to_write,
+                )
+                if not won:
+                    latest = runtime.repo.get_workflow_session(thread_id)
+                    if latest is not None:
+                        runtime.sessions[thread_id] = latest
+                        return latest
+            else:
+                runtime.repo.save_workflow_session(
+                    thread_id=thread_id,
+                    tenant_id=ctx.tenant_id,
+                    product_id=serialized["product_id"],
+                    status=serialized["status"],
+                    current_step=serialized["current_step"],
+                    mode=mode,
+                    initiated_by_user_id=initiator_uid,
+                    approved_by_user_id=session["user_id"],
+                    payload=serialized,
+                )
                 runtime.repo.append_audit_event(
                     tenant_id=ctx.tenant_id,
                     actor_user_id=session["user_id"],
-                    action="supplier_changed",
+                    action="workflow_rejected",
                     resource_type="workflow",
                     resource_id=thread_id,
-                    reason=override_info["reason"],
+                    reason=payload.comment or "",
                     details={
-                        "product_id": override_info["product_id"],
-                        "original_supplier_id": override_info["original_supplier_id"],
-                        "original_supplier_name": override_info["original_supplier_name"],
-                        "original_grand_total": override_info["original_grand_total"],
-                        "selected_supplier_id": override_info["selected_supplier_id"],
-                        "selected_supplier_name": override_info["selected_supplier_name"],
-                        "new_grand_total": override_info["new_grand_total"],
+                        "product_id": serialized["product_id"],
+                        "order_id": None,
+                        "supplier_name": final_rec.get("selected_supplier_name"),
+                        "grand_total": final_cost.get("grand_total"),
+                        "currency": final_cost.get("currency", "TRY"),
                     },
                 )
-            final_rec = serialized.get("recommendation") or {}
-            final_cost = final_rec.get("cost_breakdown") or {}
-            runtime.repo.append_audit_event(
-                tenant_id=ctx.tenant_id,
-                actor_user_id=session["user_id"],
-                action="workflow_approved" if payload.decision == "approved" else "workflow_rejected",
-                resource_type="workflow",
-                resource_id=thread_id,
-                reason=payload.comment or "",
-                details={
-                    "product_id": serialized["product_id"],
-                    "order_id": (serialized.get("logistics_order") or {}).get("order_id"),
-                    "supplier_name": final_rec.get("selected_supplier_name"),
-                    "grand_total": final_cost.get("grand_total"),
-                    "currency": final_cost.get("currency", "TRY"),
-                },
-            )
             runtime.sessions[thread_id] = serialized
             return serialized
 

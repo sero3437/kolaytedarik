@@ -1116,6 +1116,178 @@ class SQLiteRepository(ProcurementRepository):
             finally:
                 self._close_if_needed(conn)
 
+    def list_awaiting_workflows_with_existing_po(
+        self,
+        tenant_id: Optional[str] = None,
+    ) -> list[tuple[dict, LogisticsOrder]]:
+        """
+        Siparişi (purchase_orders) zaten yazılmış ama oturumu hâlâ 'starting' veya
+        'awaiting_approval' kalmış kayıtları (çökme artığı) döndürür.
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                base_sql = """
+                    SELECT
+                        ws.thread_id, ws.tenant_id, ws.product_id, ws.status AS ws_status,
+                        ws.current_step, ws.mode, ws.initiated_by_user_id AS ws_initiated_by,
+                        ws.approved_by_user_id AS ws_approved_by, ws.payload_json, ws.updated_at,
+                        po.order_id, po.supplier_id, po.quantity, po.grand_total, po.currency,
+                        po.status AS po_status, po.estimated_delivery_date, po.created_at AS po_created_at,
+                        po.initiated_by_user_id AS po_initiated_by, po.approved_by_user_id AS po_approved_by
+                    FROM workflow_sessions ws
+                    INNER JOIN purchase_orders po
+                        ON po.tenant_id = ws.tenant_id AND po.thread_id = ws.thread_id
+                    WHERE ws.status IN ('starting', 'awaiting_approval')
+                """
+                if tenant_id is not None:
+                    tid = _require_tenant_id(tenant_id)
+                    rows = conn.execute(base_sql + " AND ws.tenant_id = ?", (tid,)).fetchall()
+                else:
+                    rows = conn.execute(base_sql).fetchall()
+
+                out: list[tuple[dict, LogisticsOrder]] = []
+                for r in rows:
+                    ws_row = {
+                        "thread_id": r["thread_id"],
+                        "tenant_id": r["tenant_id"],
+                        "product_id": r["product_id"],
+                        "status": r["ws_status"],
+                        "current_step": r["current_step"],
+                        "mode": r["mode"],
+                        "initiated_by_user_id": r["ws_initiated_by"],
+                        "approved_by_user_id": r["ws_approved_by"],
+                        "payload_json": r["payload_json"],
+                        "updated_at": r["updated_at"],
+                    }
+                    ws_dict = self._row_to_workflow_session(ws_row)
+                    po = LogisticsOrder(
+                        order_id=str(r["order_id"]),
+                        tenant_id=str(r["tenant_id"]),
+                        product_id=str(r["product_id"]),
+                        supplier_id=str(r["supplier_id"]),
+                        quantity=int(r["quantity"]),
+                        grand_total=float(r["grand_total"]),
+                        currency=str(r["currency"]),
+                        status=str(r["po_status"]),
+                        estimated_delivery_date=str(r["estimated_delivery_date"]),
+                        created_at=str(r["po_created_at"]),
+                        initiated_by_user_id=r["po_initiated_by"],
+                        approved_by_user_id=r["po_approved_by"],
+                    )
+                    out.append((ws_dict, po))
+                return out
+            finally:
+                self._close_if_needed(conn)
+
+    def complete_workflow_session_and_audit(
+        self,
+        tenant_id: str,
+        thread_id: str,
+        product_id: str,
+        mode: str,
+        initiated_by_user_id: Optional[str],
+        approved_by_user_id: Optional[str],
+        payload: dict,
+        audit_events: list[dict],
+    ) -> bool:
+        """
+        Tek BEGIN IMMEDIATE transaction'ında oturumun henüz 'completed' olmadığını
+        doğrulayıp 'completed' yazar ve denetim olaylarını (supplier_changed,
+        workflow_approved / workflow_recovered_completed) yalnızca BİR kez ekler.
+        Zaten 'completed' ise False döner; hiçbir olay yazılmaz.
+        """
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT status FROM workflow_sessions WHERE tenant_id = ? AND thread_id = ?",
+                        (tid, thread_id),
+                    ).fetchone()
+                    if row is not None and str(row["status"]) == "completed":
+                        conn.rollback()
+                        return False
+
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_sessions (
+                            thread_id, tenant_id, product_id, status, current_step, mode,
+                            initiated_by_user_id, approved_by_user_id, payload_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'completed', 'order_created', ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(thread_id) DO UPDATE SET
+                            status = 'completed',
+                            current_step = 'order_created',
+                            mode = excluded.mode,
+                            initiated_by_user_id = COALESCE(excluded.initiated_by_user_id, workflow_sessions.initiated_by_user_id),
+                            approved_by_user_id = COALESCE(excluded.approved_by_user_id, workflow_sessions.approved_by_user_id),
+                            payload_json = excluded.payload_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            thread_id,
+                            tid,
+                            product_id,
+                            mode,
+                            initiated_by_user_id,
+                            approved_by_user_id,
+                            payload_json,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+
+                    existing_actions = {
+                        str(r["action"])
+                        for r in conn.execute(
+                            "SELECT action FROM audit_events WHERE tenant_id = ? AND resource_id = ?",
+                            (tid, thread_id),
+                        ).fetchall()
+                    }
+                    has_completion_event = bool(
+                        existing_actions & {"workflow_approved", "workflow_recovered_completed"}
+                    )
+                    for ev in audit_events:
+                        act = str(ev["action"])
+                        if act == "supplier_changed" and "supplier_changed" in existing_actions:
+                            continue
+                        if act in ("workflow_approved", "workflow_recovered_completed") and has_completion_event:
+                            continue
+                        conn.execute(
+                            """
+                            INSERT INTO audit_events (
+                                tenant_id, actor_user_id, action, resource_type,
+                                resource_id, reason, details_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                tid,
+                                ev.get("actor_user_id"),
+                                act,
+                                ev.get("resource_type", "workflow"),
+                                ev.get("resource_id", thread_id),
+                                ev.get("reason", "") or "",
+                                json.dumps(ev.get("details") or {}, ensure_ascii=False),
+                                now_iso,
+                            ),
+                        )
+                        existing_actions.add(act)
+                        if act in ("workflow_approved", "workflow_recovered_completed"):
+                            has_completion_event = True
+
+                    conn.commit()
+                    return True
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
+
     def clear_workflow_sessions(self) -> None:
         """Yalnızca demo reset sırasında kalıcı oturum özetlerini temizler."""
         with self._lock:

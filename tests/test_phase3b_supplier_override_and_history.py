@@ -362,15 +362,13 @@ def test_3b_gap2_crash_after_override_order_recovers_real_supplier_total_approve
     alt = next(c for c in orig_rec["compared_suppliers"] if c["supplier_id"] == "SUP-A2")
     reason_text = "Stok tükenme riski nedeniyle 2 günlük tedarikçi seçildi."
 
-    # PO yazıldıktan sonra status='completed' kaydını çöktür
-    real_save = repo.save_workflow_session
+    # PO yazıldıktan sonra atomik tamamlama + audit kaydını çöktür
+    real_complete = repo.complete_workflow_session_and_audit
 
     def crash_on_completed(*args, **kwargs):
-        if kwargs.get("status") == "completed":
-            raise RuntimeError("Simüle edilmiş DB kayıt kesintisi")
-        return real_save(*args, **kwargs)
+        raise RuntimeError("Simüle edilmiş DB kayıt kesintisi")
 
-    monkeypatch.setattr(repo, "save_workflow_session", crash_on_completed)
+    monkeypatch.setattr(repo, "complete_workflow_session_and_audit", crash_on_completed)
     try:
         client.post(
             f"/api/workflows/{tid}/decision",
@@ -384,7 +382,7 @@ def test_3b_gap2_crash_after_override_order_recovers_real_supplier_total_approve
         )
     except RuntimeError:
         pass
-    monkeypatch.setattr(repo, "save_workflow_session", real_save)
+    monkeypatch.setattr(repo, "complete_workflow_session_and_audit", real_complete)
 
     # DB'de SUP-A2 siparişi mevcut ama session henüz awaiting_approval durumunda
     assert len(repo.list_purchase_orders("tenant_alpha")) == 1

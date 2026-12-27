@@ -4,20 +4,26 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ProcureAI — Satın Alma Yönetimi</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <div class="app-shell">
     <!-- SOL GEZİNTİ MENÜSÜ (SIDEBAR) -->
     <aside class="sidebar">
       <div class="sidebar-brand">
-        <div class="brand-logo">P</div>
-        <div>
-          <div class="brand-name">ProcureAI</div>
-          <div class="brand-tag">Satın Alma Yönetimi</div>
+        <div class="brand-identity">
+          <div class="brand-logo">P</div>
+          <div>
+            <div class="brand-name">ProcureAI</div>
+            <div class="brand-tag">Satın Alma Yönetimi</div>
+          </div>
         </div>
+        <button id="mobileMenuToggleBtn" class="btn btn-secondary mobile-menu-toggle" type="button" aria-expanded="false" aria-controls="sidebarMenuContent">
+          Menü ☰
+        </button>
       </div>
 
+      <div id="sidebarMenuContent" class="sidebar-menu-content">
       <nav class="nav-menu" aria-label="Ana Menü">
         <a href="/" class="nav-item active" data-route="/">
           <span class="nav-icon">◈</span>
@@ -55,6 +61,7 @@
             <span id="sidebarRole" class="badge badge-purple">—</span>
           </div>
         </div>
+      </div>
       </div>
     </aside>
 
@@ -407,7 +414,7 @@
                 <strong id="tempPasswordTitle">Geçici şifre oluşturuldu</strong>
                 <div style="margin-top:6px;">
                   Kullanıcı: <strong id="tempPasswordEmail"></strong> •
-                  Geçici Şifre: <code id="tempPasswordValue" style="font-size:15px; user-select:all; padding:2px 6px; background:rgba(0,0,0,0.25); border-radius:4px;"></code>
+                  Geçici Şifre: <code id="tempPasswordValue" class="temp-pw-code"></code>
                 </div>
                 <div style="margin-top:4px; font-size:12px;">
                   Bu geçici şifre yalnızca bir kez gösterilir; e-posta gönderilmez. Lütfen güvenli şekilde kullanıcıya iletin.
@@ -428,11 +435,11 @@
             <form id="createUserForm" style="display:flex; flex-wrap:wrap; gap:12px; align-items:flex-end;">
               <label class="control-group" style="flex:1; min-width:200px;">
                 <span>E-posta</span>
-                <input id="newUserEmail" type="email" placeholder="ornek@sirket.com" required />
+                <input id="newUserEmail" type="email" placeholder="ornek@sirket.com" autocomplete="off" required />
               </label>
               <label class="control-group" style="flex:1; min-width:180px;">
                 <span>Görünen Ad</span>
-                <input id="newUserDisplayName" type="text" placeholder="Ad Soyad" required />
+                <input id="newUserDisplayName" type="text" placeholder="Ad Soyad" autocomplete="off" required />
               </label>
               <label class="control-group" style="min-width:160px;">
                 <span>Rol</span>
@@ -495,15 +502,15 @@
         <form id="forcePasswordForm" class="login-form">
           <label class="control-group">
             <span>Mevcut / Geçici Şifre</span>
-            <input id="forceCurrentPassword" type="password" required />
+            <input id="forceCurrentPassword" type="password" autocomplete="current-password" required />
           </label>
           <label class="control-group">
             <span>Yeni Şifre (en az 10 karakter)</span>
-            <input id="forceNewPassword" type="password" minlength="10" required />
+            <input id="forceNewPassword" type="password" minlength="10" autocomplete="new-password" required />
           </label>
           <label class="control-group">
             <span>Yeni Şifre (tekrar)</span>
-            <input id="forceConfirmPassword" type="password" minlength="10" required />
+            <input id="forceConfirmPassword" type="password" minlength="10" autocomplete="new-password" required />
           </label>
           <div id="forcePasswordError" class="alert error hidden" style="margin:0;"></div>
           <div style="display:flex; gap:10px;">
@@ -517,26 +524,26 @@
 
   <!-- GİRİŞ EKRANI (LOGIN OVERLAY) -->
   <div id="loginOverlay" class="login-overlay hidden">
-    <div class="login-card">
+    <div id="loginCard" class="login-card single-col">
       <div class="login-left">
         <div class="sidebar-brand" style="border:none; padding:0; margin-bottom:16px;">
           <div class="brand-logo">P</div>
           <div>
-            <div class="brand-name">ProcureAI SaaS</div>
-            <div class="brand-tag">Rol Tabanlı Güvenli Giriş (RBAC)</div>
+            <div class="brand-name">ProcureAI</div>
+            <div id="loginSubtitle" class="brand-tag">Güvenli Kullanıcı Girişi</div>
           </div>
         </div>
-        <p class="muted" style="font-size:13px; margin:0 0 16px;">
-          Normal kullanıcılar yalnızca kendi rolüyle işlem yapar. <strong>Admin</strong> ile giriş yaptığınızda jüri sunumu için roller arasında geçiş yapabilirsiniz.
+        <p id="loginDesc" class="muted" style="font-size:13px; margin:0 0 16px;">
+          Devam etmek için şirket e-posta adresiniz ve şifrenizle giriş yapın.
         </p>
-        <form id="loginForm" class="login-form">
+        <form id="loginForm" class="login-form" autocomplete="on">
           <label class="control-group">
             <span>E-posta</span>
-            <input id="loginUsername" type="email" placeholder="ör. alpha.admin@example.com" required />
+            <input id="loginUsername" type="email" placeholder="ornek@sirket.com" autocomplete="username" required />
           </label>
           <label class="control-group">
             <span id="loginPasswordLabel">Şifre</span>
-            <input id="loginPassword" type="password" placeholder="Şifrenizi girin" required />
+            <input id="loginPassword" type="password" placeholder="Şifrenizi girin" autocomplete="current-password" required />
           </label>
           <div id="loginError" class="alert error hidden" style="margin:0;"></div>
           <button class="btn btn-primary" type="submit">Giriş Yap</button>
@@ -600,19 +607,19 @@
       </div>
       <div class="modal-body" style="padding:18px 20px;">
         <div id="confirmModalSummary" class="approval-fact" style="margin-bottom:12px;"></div>
-        <label id="confirmCommentGroup" class="control-group" style="margin-bottom:12px;">
+        <label id="confirmCommentGroup" class="control-group" style="margin-bottom:0;">
           <span id="confirmCommentLabel">Not (isteğe bağlı)</span>
           <textarea id="confirmDecisionComment" rows="3" placeholder="Kısa bir not yazabilirsiniz..."></textarea>
         </label>
-        <div id="confirmModalError" class="alert error hidden" style="margin:0 0 12px;"></div>
-        <div style="display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap;">
-          <button id="confirmCancelBtn" class="btn btn-secondary" type="button">Vazgeç</button>
-          <button id="confirmSubmitBtn" class="btn btn-success" type="button">Evet, Onayla</button>
-        </div>
+        <div id="confirmModalError" class="alert error hidden" style="margin:12px 0 0;"></div>
+      </div>
+      <div class="modal-footer confirm-modal-actions">
+        <button id="confirmCancelBtn" class="btn btn-secondary" type="button">Vazgeç</button>
+        <button id="confirmSubmitBtn" class="btn btn-success" type="button">Evet, Onayla</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>
