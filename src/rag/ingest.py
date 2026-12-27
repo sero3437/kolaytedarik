@@ -13,7 +13,7 @@ from typing import Optional
 from src.config.settings import get_settings
 from src.rag.chunker import load_all_contract_chunks
 from src.rag.embeddings import EmbeddingProvider, get_embedding_provider
-from src.rag.store import ChromaHybridContractStore
+from src.rag.store import ChromaHybridContractStore, collection_name_for_provider
 
 
 def ingest_contracts(
@@ -21,11 +21,14 @@ def ingest_contracts(
     persist_directory: Optional[str] = "data/chroma_db",
     embedding_provider: Optional[EmbeddingProvider] = None,
     extra_contracts_dirs: Optional[list[str | Path]] = None,
+    collection_name: Optional[str] = None,
 ) -> tuple[ChromaHybridContractStore, int]:
     """
     Sözleşmeleri yükler, parçalar ve vektör deposuna indeksler.
     İsteğe bağlı extra_contracts_dirs ile ek şirket alt klasörlerini (ör. anadolu/)
     temel 11 maddelik test setini bozmadan aynı depoya indeksler.
+    collection_name verilmezse sağlayıcıya özel koleksiyon adı kullanılarak
+    sağlayıcı değişiminde çalışan eski indeks korunur (silinmez).
     Geriye (depo_nesnesi, indekslenen_parça_sayısı) ikilisini döndürür.
     """
     embedder = embedding_provider if embedding_provider is not None else get_embedding_provider()
@@ -34,12 +37,16 @@ def ingest_contracts(
         extra_path = Path(extra_dir)
         if extra_path.is_dir():
             chunks.extend(load_all_contract_chunks(contracts_dir=extra_path))
+    resolved_collection = collection_name or collection_name_for_provider(
+        "procurement_contracts", embedder.provider_name
+    )
     store = ChromaHybridContractStore(
         embedding_provider=embedder,
         persist_directory=persist_directory,
+        collection_name=resolved_collection,
     )
     count = store.upsert_chunks(chunks)
-    # Diskten silinen sözleşmelerin eski parçalarını ChromaDB'den temizle
+    # Diskten silinen sözleşmelerin eski parçalarını yalnızca bu koleksiyondan temizle
     store.remove_missing_contracts({c.chunk_id for c in chunks})
     return store, count
 

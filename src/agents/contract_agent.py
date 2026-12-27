@@ -80,6 +80,108 @@ def _infer_discount_rate(
     return float(matches[0].replace(",", "."))
 
 
+_TR_UNITS: dict[str, int] = {
+    "sıfır": 0, "bir": 1, "iki": 2, "üç": 3, "dört": 4, "beş": 5,
+    "altı": 6, "yedi": 7, "sekiz": 8, "dokuz": 9,
+}
+_TR_TENS: dict[str, int] = {
+    "on": 10, "yirmi": 20, "otuz": 30, "kırk": 40, "elli": 50,
+    "altmış": 60, "yetmiş": 70, "seksen": 80, "doksan": 90,
+}
+
+
+def _extract_tr_word_numbers(text: str) -> set[int]:
+    """Metindeki Türkçe yazıyla yazılmış sayıları (ör. 'kırk beş', 'iki yüz', 'dokuz') çıkarır."""
+    tokens = re.findall(r"[a-zçğıöşü]+", normalize_turkish_text(text))
+    found: set[int] = set()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        val: Optional[int] = None
+        step = 1
+        if tok in _TR_UNITS and i + 1 < len(tokens) and tokens[i + 1] == "yüz":
+            val = _TR_UNITS[tok] * 100
+            step = 2
+            if i + step < len(tokens) and tokens[i + step] in _TR_TENS:
+                val += _TR_TENS[tokens[i + step]]
+                step += 1
+            if i + step < len(tokens) and tokens[i + step] in _TR_UNITS:
+                val += _TR_UNITS[tokens[i + step]]
+                step += 1
+        elif tok == "yüz":
+            val = 100
+            if i + step < len(tokens) and tokens[i + step] in _TR_TENS:
+                val += _TR_TENS[tokens[i + step]]
+                step += 1
+            if i + step < len(tokens) and tokens[i + step] in _TR_UNITS:
+                val += _TR_UNITS[tokens[i + step]]
+                step += 1
+        elif tok in _TR_TENS:
+            val = _TR_TENS[tok]
+            if i + 1 < len(tokens) and tokens[i + 1] in _TR_UNITS:
+                val += _TR_UNITS[tokens[i + 1]]
+                step = 2
+        elif tok in _TR_UNITS:
+            val = _TR_UNITS[tok]
+        if val is not None:
+            found.add(val)
+        i += step
+    return found
+
+
+def _live_text_supports_discount(
+    text: str,
+    title: str,
+    rate: float,
+    order_quantity: Optional[int],
+) -> tuple[bool, str]:
+    """
+    Canlı LLM tarafından okunan indirim oranının ve varsa adet eşiğinin
+    madde metni tarafından (rakam veya Türkçe yazı) gerçekten desteklendiğini doğrular.
+    """
+    combined = normalize_turkish_text(f"{title} {text}")
+    # Metinde %X, yüzde X, yüzde <yazı> biçiminde geçen oranları topla
+    supported_rates: set[float] = set()
+    for m in re.finditer(r"%\s*(\d+(?:[.,]\d+)?)", combined):
+        supported_rates.add(float(m.group(1).replace(",", ".")))
+    for m in re.finditer(r"yüzde\s*(\d+(?:[.,]\d+)?)", combined):
+        supported_rates.add(float(m.group(1).replace(",", ".")))
+    for m in re.finditer(r"yüzde\s+([a-zçğıöşü]+(?:\s+[a-zçğıöşü]+)?)", combined):
+        for wval in _extract_tr_word_numbers(m.group(1)):
+            if 0 <= wval <= 100:
+                supported_rates.add(float(wval))
+    if any(p in combined for p in ("sıfır", "indirim yok", "iskonto yok", "iskonto uygulanmaz", "tanımlanmamıştır")):
+        supported_rates.add(0.0)
+
+    if round(rate, 4) not in {round(r, 4) for r in supported_rates}:
+        return False, f"bildirilen %{rate} oranı madde metninde bulunmuyor"
+
+    # Eşik kontrolü: metinde en az / üzeri / fazlası / aralığında eşiği varsa ve adet altındaysa reddet
+    if rate > 0.0 and order_quantity is not None:
+        thresholds: list[int] = []
+        for m in re.finditer(r"(?:en\s+az\s+)?(\d+)\s*(?:-\s*\d+\s*)?(?:adet|birim|parça|ve\s+üzeri|ve\s+yukarısı|ve\s+fazlası)", combined):
+            thresholds.append(int(m.group(1)))
+        for m in re.finditer(r"((?:bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz)?\s*yüz(?:\s+[a-zçğıöşü]+)?)\s*(?:adet|birim|parça)", combined):
+            thresholds.extend(_extract_tr_word_numbers(m.group(1)))
+        if thresholds and order_quantity < min(thresholds):
+            return False, f"sipariş adedi ({order_quantity}) madde eşiğinin ({min(thresholds)}) altında"
+    return True, ""
+
+
+def _live_text_supports_payment_days(text: str, title: str, days: int) -> bool:
+    """Canlı LLM'in okuduğu vade gününün madde metninde (rakam, yazı veya 'N ay') geçtiğini doğrular."""
+    combined = normalize_turkish_text(f"{title} {text}")
+    supported: set[int] = set()
+    for m in re.finditer(r"(\d+)\s*(?:takvim\s+|iş\s+)?gün", combined):
+        supported.add(int(m.group(1)))
+    for m in re.finditer(r"(\d+)\s*ay", combined):
+        supported.add(int(m.group(1)) * 30)
+    # "kırk beş takvim günü" gibi yazı ile yazılmış vadeler
+    for m in re.finditer(r"([a-zçğıöşü]+(?:\s+[a-zçğıöşü]+){0,2})\s*(?:takvim\s+|iş\s+)?gün", combined):
+        supported.update(_extract_tr_word_numbers(m.group(1)))
+    return days in supported
+
+
 def _infer_payment_days(text: str, title: str) -> Optional[int]:
     """Ödeme veya vade maddesinden gün sayısını ayıklar."""
     lowered = normalize_turkish_text(f"{title} {text}")
@@ -217,10 +319,30 @@ def run_contract_agent(
         )
         user_prompt = "İlgili sözleşme maddeleri:\n\n" + "\n\n---\n\n".join(context_blocks)
 
-        structured_llm = llm.with_structured_output(ContractExtractionOutput)
-        raw_output: ContractExtractionOutput = structured_llm.invoke(
-            [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-        )
+        # Gerçekte yanıt veren model adını yakalamak için include_raw=True deneriz;
+        # eski/sahte (mock) LLM'ler desteklemiyorsa normal çağrıya düşeriz.
+        responding_model: Optional[str] = None
+        try:
+            structured_llm = llm.with_structured_output(ContractExtractionOutput, include_raw=True)
+            wrapped_output = structured_llm.invoke(
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+            )
+            if isinstance(wrapped_output, dict) and "parsed" in wrapped_output:
+                raw_output = wrapped_output["parsed"]
+                raw_msg = wrapped_output.get("raw")
+                meta = getattr(raw_msg, "response_metadata", None) or {}
+                responding_model = meta.get("model_name") or meta.get("model")
+            else:
+                raw_output = wrapped_output
+        except TypeError:
+            structured_llm = llm.with_structured_output(ContractExtractionOutput)
+            raw_output = structured_llm.invoke(
+                [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+            )
+        if responding_model is None:
+            responding_model = getattr(llm, "model", None) or getattr(llm, "model_name", None)
+        if responding_model:
+            audit_notes.append(f"Contract Agent (canlı LLM): Yanıtlayan model='{responding_model}'.")
 
         # HALÜSİNASYON, İZOLASYON VE İNDİRİM ORANI DOĞRULAMA KATMANI
         validated_clauses = []
@@ -252,30 +374,27 @@ def run_contract_agent(
                 )
 
             if clause.discount_rate is not None:
-                expected_rate = _infer_discount_rate(
+                ok_disc, disc_reason = _live_text_supports_discount(
                     source_chunk.text,
                     source_chunk.title,
+                    rate=clause.discount_rate,
                     order_quantity=order_quantity,
                 )
-                allowed_rates = (
-                    {expected_rate}
-                    if expected_rate is not None
-                    else set()
-                )
-                if order_quantity is None:
-                    allowed_rates.update(pct for _, pct in _extract_discount_tiers(source_chunk.text))
-                if clause.discount_rate not in allowed_rates:
+                if not ok_disc:
                     blocked_count += 1
                     errors.append(
                         f"Contract Agent indirim doğrulama engeli: '{clause.citation}' için "
-                        f"bildirilen %{clause.discount_rate} oranı madde metniyle uyuşmuyor."
+                        f"{disc_reason}."
                     )
                     continue
 
             # Ödeme vadesi (payment_terms_days) doğrulaması: uydurma vade günlerini engelle
             if clause.payment_terms_days is not None:
-                expected_days = _infer_payment_days(source_chunk.text, source_chunk.title)
-                if expected_days is None or clause.payment_terms_days != expected_days:
+                if not _live_text_supports_payment_days(
+                    source_chunk.text,
+                    source_chunk.title,
+                    days=clause.payment_terms_days,
+                ):
                     blocked_count += 1
                     errors.append(
                         f"Contract Agent vade doğrulama engeli: '{clause.citation}' için "

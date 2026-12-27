@@ -5,9 +5,52 @@
 # Yarın Gemini yerine Claude veya OpenAI kullanmak isterseniz sadece .env değişir.
 # ==============================================================================
 
+import re
 from typing import Optional
 from langchain_core.language_models.chat_models import BaseChatModel  # Tüm LangChain sohbet modellerinin ortak ata sınıfı
 from src.config.settings import Settings, get_settings
+
+# API çağrılarında kullanıcının asla ~15 saniyeden fazla beklememesi için kısa zaman aşımı
+DEFAULT_GEMINI_TIMEOUT_SECONDS: float = 12.0
+DEFAULT_GEMINI_MAX_RETRIES: int = 1
+
+_KEY_REDACT_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{10,}|(?:api_?key|key)\s*[=:]\s*[^\s&'\"]+)", re.IGNORECASE)
+_PROGRAMMING_ERRORS = (
+    AssertionError,
+    AttributeError,
+    ImportError,
+    IndexError,
+    KeyError,
+    NameError,
+    SyntaxError,
+    TypeError,
+    ZeroDivisionError,
+)
+_PROVIDER_MODULE_PREFIXES = ("google", "httpx", "httpcore", "urllib", "requests", "grpc", "openai", "anthropic")
+
+
+def _sanitize_error_message(raw_message: object) -> str:
+    """Hata mesajından API anahtarı benzeri gizli değerleri maskeler."""
+    return _KEY_REDACT_RE.sub("REDACTED", str(raw_message))
+
+
+def is_recoverable_provider_error(exc: BaseException) -> bool:
+    """
+    Ağ, zaman aşımı, kota veya sağlayıcı kaynaklı hataları True döndürür.
+    Programlama hatalarını (TypeError, AttributeError vb.) asla sessizce yutmamak için False döndürür.
+    """
+    if isinstance(exc, _PROGRAMMING_ERRORS):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    mod = type(exc).__module__ or ""
+    if mod.startswith(_PROVIDER_MODULE_PREFIXES):
+        return True
+    name = type(exc).__name__
+    return any(
+        tok in name
+        for tok in ("Timeout", "Connection", "ServiceUnavailable", "ResourceExhausted", "DeadlineExceeded", "RateLimit", "APIError")
+    )
 
 
 def _is_missing_key(api_key: Optional[str]) -> bool:
@@ -47,6 +90,8 @@ def get_llm(settings: Optional[Settings] = None, temperature: float = 0.0) -> Ba
             model=cfg.gemini_model,
             google_api_key=cfg.gemini_api_key,
             temperature=temperature,
+            timeout=DEFAULT_GEMINI_TIMEOUT_SECONDS,
+            max_retries=DEFAULT_GEMINI_MAX_RETRIES,
         )
 
     # 2) OPSİYONEL SAĞLAYICI: OPENAI (GPT-4o-mini vb.)

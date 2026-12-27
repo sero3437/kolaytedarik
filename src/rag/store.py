@@ -10,7 +10,21 @@
 #    aramasını Reciprocal Rank Fusion (RRF) formülüyle birleştirir.
 # ==============================================================================
 
+import logging
+import re
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+
+def collection_name_for_provider(base_name: str, provider_name: str) -> str:
+    """
+    Sağlayıcı değiştiğinde çalışan eski indeksi silmeden ayrı koleksiyon tutmak için
+    güvenli ChromaDB koleksiyon adı üretir.
+    """
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", provider_name).strip("_").lower() or "default"
+    raw = f"{base_name}__{slug}"
+    return raw[:63].rstrip("_")
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -332,3 +346,72 @@ class ChromaHybridContractStore(ContractSearchStore):
 
         results.sort(key=lambda item: item.rrf_score, reverse=True)
         return results[:top_k]
+
+
+class FallbackContractStore(ContractSearchStore):
+    """
+    Birincil (ör. Gemini) arama deposu çalışma anında ağ/zaman aşımı/kota hatası
+    verdiğinde o istek için yerel (local) indekse düşen; birincil depo düzeldiğinde
+    otomatik olarak ona geri dönen sarmalayıcı sınıf.
+    Programlama hatalarını (TypeError vb.) gizlemez.
+    """
+
+    def __init__(
+        self,
+        primary_store: ContractSearchStore,
+        fallback_store: ContractSearchStore,
+        primary_provider_name: str,
+        fallback_provider_name: str,
+    ) -> None:
+        self.primary_store = primary_store
+        self.fallback_store = fallback_store
+        self.primary_provider_name = primary_provider_name
+        self.fallback_provider_name = fallback_provider_name
+        self.last_fallback_active: bool = False
+        self.last_fallback_message: str = ""
+
+    def upsert_chunks(self, chunks: list[ContractChunk]) -> int:
+        return self.primary_store.upsert_chunks(chunks)
+
+    def hybrid_search(
+        self,
+        tenant_id: str,
+        query: str,
+        supplier_id: Optional[str] = None,
+        active_only: bool = True,
+        top_k: int = 5,
+    ) -> list[SearchResult]:
+        from src.config.llm_factory import _sanitize_error_message, is_recoverable_provider_error
+
+        try:
+            results = self.primary_store.hybrid_search(
+                tenant_id=tenant_id,
+                query=query,
+                supplier_id=supplier_id,
+                active_only=active_only,
+                top_k=top_k,
+            )
+            self.last_fallback_active = False
+            self.last_fallback_message = ""
+            return results
+        except Exception as exc:
+            if not is_recoverable_provider_error(exc):
+                raise
+            logger.warning(
+                "Birincil arama sağlayıcısı (%s) geçici olarak erişilemedi (%s: %s); "
+                "istek yerel indeksten karşılandı.",
+                self.primary_provider_name,
+                type(exc).__name__,
+                _sanitize_error_message(exc),
+            )
+            self.last_fallback_active = True
+            self.last_fallback_message = (
+                "Yapay zeka arama hizmetine geçici olarak ulaşılamadı; sonuçlar çevrimdışı modda getirildi."
+            )
+            return self.fallback_store.hybrid_search(
+                tenant_id=tenant_id,
+                query=query,
+                supplier_id=supplier_id,
+                active_only=active_only,
+                top_k=top_k,
+            )

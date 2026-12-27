@@ -37,8 +37,8 @@ class Settings(BaseSettings):
         description="Google AI Studio'dan alınan Gemini API anahtarı",
     )
     gemini_model: str = Field(
-        default="gemini-2.5-flash",
-        description="Kullanılacak Gemini model adı",
+        default="gemini-3.5-flash-lite",
+        description="Kullanılacak kararlı Gemini model adı (gemini-2.5-flash 1 Aralık 2026'da kapatılıp bu modele yönlendirildi)",
     )
 
     # İleride tek satırla geçiş yapabilmemiz için diğer sağlayıcıların ayarları (opsiyonel)

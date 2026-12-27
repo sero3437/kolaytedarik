@@ -29,6 +29,7 @@ import time
 # nedeniyle tarayıcıda engellenmesini önlemek için MIME tiplerini açıkça kaydediyoruz.
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
+import logging
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
@@ -42,7 +43,12 @@ from pydantic import BaseModel, Field
 
 from src.agents.contract_agent import run_contract_agent
 from src.agents.procurement_agent import _match_supplier_contract_benefits
-from src.config.llm_factory import _is_missing_key, get_llm
+from src.config.llm_factory import (
+    _is_missing_key,
+    _sanitize_error_message,
+    get_llm,
+    is_recoverable_provider_error,
+)
 from src.config.settings import get_settings
 from src.db.repository import SQLiteRepository
 from src.db.seed import ensure_demo_users, seed_database, seed_database_if_empty
@@ -68,7 +74,13 @@ from src.graph import (
     start_procurement_workflow,
 )
 from src.observability import WorkflowTracer
-from src.rag import LocalDeterministicEmbeddingProvider, ingest_contracts, load_all_contract_chunks
+from src.rag import (
+    LocalDeterministicEmbeddingProvider,
+    get_embedding_provider,
+    ingest_contracts,
+    load_all_contract_chunks,
+)
+from src.rag.store import FallbackContractStore
 from src.schemas import ProcurementState
 from src.security import ROLE_PERMISSIONS, RoleType, TenantContext, authorize_tenant_action
 
@@ -267,12 +279,49 @@ class AppRuntime:
         if self.demo_mode:
             ensure_demo_users(self.repo)
         contract_dirs = self.get_contract_dirs()
-        self.store, _ = ingest_contracts(
+        _logger = logging.getLogger(__name__)
+        # Yerel indeks her zaman ayrı koleksiyonda hazır tutulur (Gemini koparsa kesintisiz fallback için)
+        local_embedder = LocalDeterministicEmbeddingProvider()
+        self.local_store, _ = ingest_contracts(
             contracts_dir=contract_dirs[0],
             persist_directory=resolved_chroma,
-            embedding_provider=LocalDeterministicEmbeddingProvider(),
+            embedding_provider=local_embedder,
             extra_contracts_dirs=contract_dirs[1:],
         )
+        # EMBEDDING_PROVIDER ayarına uy; Gemini erişilemezse çalışmayı kesmeden çevrimdışı moda geç
+        self.embedding_fallback_active: bool = False
+        self.embedding_status_message: str = "Kural tabanlı / çevrimdışı arama modu etkin."
+        self.store = self.local_store
+        self.active_embedding_provider: str = local_embedder.provider_name
+        try:
+            embedder = get_embedding_provider(self.settings)
+            if embedder.provider_name != local_embedder.provider_name:
+                primary_store, _ = ingest_contracts(
+                    contracts_dir=contract_dirs[0],
+                    persist_directory=resolved_chroma,
+                    embedding_provider=embedder,
+                    extra_contracts_dirs=contract_dirs[1:],
+                )
+                self.store = FallbackContractStore(
+                    primary_store=primary_store,
+                    fallback_store=self.local_store,
+                    primary_provider_name=embedder.provider_name,
+                    fallback_provider_name=local_embedder.provider_name,
+                )
+                self.active_embedding_provider = embedder.provider_name
+                self.embedding_status_message = f"Canlı yapay zeka arama etkin ({embedder.provider_name})."
+        except Exception as exc:
+            if not is_recoverable_provider_error(exc):
+                raise
+            _logger.warning(
+                "Embedding sağlayıcısı başlatılamadı (%s: %s); çevrimdışı moda düşüldü.",
+                type(exc).__name__,
+                _sanitize_error_message(exc),
+            )
+            self.embedding_fallback_active = True
+            self.embedding_status_message = (
+                "Yapay zeka arama hizmetine ulaşılamadı; sistem çevrimdışı modda çalışmaya devam ediyor."
+            )
         self.tracer = WorkflowTracer()
         # Kalıcı LangGraph checkpointer (SqliteSaver): bekleyen onaylar restart sonrası korunur
         self._checkpoint_path = (
@@ -653,6 +702,26 @@ class AppRuntime:
             )
         return session
 
+    def get_embedding_status(self) -> dict:
+        """Açılış veya çalışma anındaki arama sağlayıcısı fallback durumunu döndürür."""
+        if self.embedding_fallback_active:
+            return {
+                "embedding_provider": self.active_embedding_provider,
+                "embedding_fallback_active": True,
+                "embedding_status_message": self.embedding_status_message,
+            }
+        if isinstance(self.store, FallbackContractStore) and self.store.last_fallback_active:
+            return {
+                "embedding_provider": self.store.fallback_provider_name,
+                "embedding_fallback_active": True,
+                "embedding_status_message": self.store.last_fallback_message,
+            }
+        return {
+            "embedding_provider": self.active_embedding_provider,
+            "embedding_fallback_active": False,
+            "embedding_status_message": self.embedding_status_message,
+        }
+
     def get_contract_dirs(self) -> list[Path]:
         """Ana sözleşme klasörünü ve tenant_anadolu yüklüyse alt klasörünü döndürür."""
         base_dir = Path(self.contracts_dir)
@@ -763,6 +832,7 @@ def create_app(
             "status": "ok",
             "demo_mode": runtime.demo_mode,
             "gemini_configured": runtime.is_gemini_configured(),
+            **runtime.get_embedding_status(),
         }
 
     @app.get("/api/auth/accounts")
@@ -1193,6 +1263,7 @@ def create_app(
             "products": product_rows,
             "sessions": tenant_sessions,
             "orders": orders,
+            **runtime.get_embedding_status(),
         }
 
     @app.post("/api/workflows/start")
@@ -1231,22 +1302,52 @@ def create_app(
                 ) from exc
 
             try:
-                graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
-                _, state = start_procurement_workflow(
-                    graph=graph,
-                    tenant_id=ctx.tenant_id,
-                    product_id=payload.product_id,
-                    thread_id=thread_id,
-                    max_retries=runtime.settings.max_procurement_retries,
-                    context=ctx,
-                    initiated_by_user_id=session["user_id"],
-                )
+                fallback_note: Optional[str] = None
+                try:
+                    graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
+                    _, state = start_procurement_workflow(
+                        graph=graph,
+                        tenant_id=ctx.tenant_id,
+                        product_id=payload.product_id,
+                        thread_id=thread_id,
+                        max_retries=runtime.settings.max_procurement_retries,
+                        context=ctx,
+                        initiated_by_user_id=session["user_id"],
+                    )
+                except Exception as exc:
+                    if not payload.use_live_llm or not is_recoverable_provider_error(exc):
+                        raise
+                    logging.getLogger(__name__).warning(
+                        "Canlı LLM ulaşılamadı (%s: %s); talep çevrimdışı modda değerlendirildi.",
+                        type(exc).__name__,
+                        _sanitize_error_message(exc),
+                    )
+                    # Canlı LLM ulaşılamazsa kullanıcıyı kilitleme; çevrimdışı modda tamamla ve dürüstçe bildir
+                    mode = "offline"
+                    fallback_note = (
+                        "Canlı yapay zeka hizmetine ulaşılamadı; talep çevrimdışı modda değerlendirildi."
+                    )
+                    graph = runtime.get_graph(use_live_llm=False)
+                    _, state = start_procurement_workflow(
+                        graph=graph,
+                        tenant_id=ctx.tenant_id,
+                        product_id=payload.product_id,
+                        thread_id=thread_id,
+                        max_retries=runtime.settings.max_procurement_retries,
+                        context=ctx,
+                        initiated_by_user_id=session["user_id"],
+                    )
                 serialized = _serialize_state(
                     thread_id=thread_id,
                     state=state,
                     tracer=runtime.tracer,
                     mode=mode,
                 )
+                if fallback_note:
+                    serialized["llm_fallback_active"] = True
+                    serialized["llm_fallback_message"] = fallback_note
+                    serialized["audit_log"] = [fallback_note, *(serialized.get("audit_log") or [])]
+                serialized.update(runtime.get_embedding_status())
                 serialized["initiated_by_user_id"] = session["user_id"]
                 serialized["initiated_by_username"] = session["user_id"]
                 serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -2143,6 +2244,7 @@ def create_app(
             "tenant_id": tenant_id,
             "contracts": list(grouped.values()),
             "search_results": search_results,
+            **runtime.get_embedding_status(),
         }
 
     @app.get("/api/tenants/{tenant_id}/contracts/{contract_id}")

@@ -21,9 +21,10 @@ Bu rehber, kurgusal **`Anadolu Bisiklet A.Ş.`** (`tenant_anadolu`) şirketi üz
    .\.venv\Scripts\python.exe -m src.db.seed --refresh-quotes
    ```
 
-3. **Sunucuyu `DEMO_MODE=true` ile başlat:**
+3. **Sunucuyu `DEMO_MODE=true` ve `EMBEDDING_PROVIDER=local` ile başlat** *(ana sunumun internete bağlı kalmaması için)*:
    ```powershell
    $env:DEMO_MODE = "true"
+   $env:EMBEDDING_PROVIDER = "local"
    .\.venv\Scripts\uvicorn.exe src.api.app:app --host 127.0.0.1 --port 8000
    ```
    Tarayıcıda `http://127.0.0.1:8000` adresini açın.

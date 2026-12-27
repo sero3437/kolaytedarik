@@ -186,6 +186,7 @@ const els = {
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   resetDemoBtn: document.getElementById("resetDemoBtn"),
   alertBanner: document.getElementById("alertBanner"),
+  fallbackStatusBanner: document.getElementById("fallbackStatusBanner"),
   statTenantName: document.getElementById("statTenantName"),
   statCriticalCount: document.getElementById("statCriticalCount"),
   statPendingCount: document.getElementById("statPendingCount"),
@@ -653,6 +654,7 @@ async function initHealthAndDemoMode() {
   try {
     const health = await apiRequest("/api/health");
     state.demoMode = Boolean(health.demo_mode);
+    updateFallbackBanner(health);
   } catch (_) {
     state.demoMode = false;
   }
@@ -849,6 +851,7 @@ async function loadDashboard() {
   renderMyRequests();
   renderSessionPills();
   renderActiveSession();
+  updateFallbackBanner(data);
 }
 
 function renderProducts(products) {
@@ -1372,6 +1375,29 @@ function renderActiveSession() {
   els.auditList.innerHTML = logs.map((entry) => `<li>${escapeHtml(entry)}</li>`).join("");
 }
 
+function updateFallbackBanner(payload) {
+  if (!els.fallbackStatusBanner) return;
+  if (payload && Object.prototype.hasOwnProperty.call(payload, "llm_fallback_active")) {
+    state.lastLlmFallbackMessage = payload.llm_fallback_active
+      ? (payload.llm_fallback_message || "")
+      : "";
+  }
+  const msgs = [];
+  if (payload && payload.embedding_fallback_active && payload.embedding_status_message) {
+    msgs.push(payload.embedding_status_message);
+  }
+  if (state.lastLlmFallbackMessage) {
+    msgs.push(state.lastLlmFallbackMessage);
+  }
+  if (msgs.length > 0) {
+    els.fallbackStatusBanner.textContent = msgs.join(" • ");
+    els.fallbackStatusBanner.classList.remove("hidden");
+  } else {
+    els.fallbackStatusBanner.textContent = "";
+    els.fallbackStatusBanner.classList.add("hidden");
+  }
+}
+
 async function loadContracts() {
   if (!state.token) return;
   const params = new URLSearchParams({
@@ -1381,6 +1407,7 @@ async function loadContracts() {
   if (q) params.set("query", q);
 
   const data = await apiRequest(`/api/tenants/${state.tenantId}/contracts?${params.toString()}`);
+  updateFallbackBanner(data);
   els.contractsCountBadge.textContent = `${data.contracts.length} Sözleşme`;
 
   els.contractsGrid.innerHTML = data.contracts
@@ -1630,6 +1657,7 @@ async function startWorkflow(productId) {
         use_live_llm: state.useLiveLlm,
       }),
     });
+    updateFallbackBanner(result);
     state.activeThreadId = result.thread_id;
     const productLabel = result.inventory_analysis?.product_name || "Seçili ürün";
     if (result.status === "failed") {

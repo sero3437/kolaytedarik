@@ -134,7 +134,25 @@
   - **Yeni test dosyası:** [test_phase4b_contracts_and_demo.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase4b_contracts_and_demo.py) (**5/5 pass**).
   - **Gerçek tarayıcı doğrulaması (`http://127.0.0.1:8097`, `DEMO_MODE=true`, `ui_verify_phase4b_v2.db`, `1440x900` & `375x812`):** `0` konsol/HTTP hatası; `anadolu_bogazici_disli_2026.md` (`948` bayt) indirme, `PO-18CBD15A` PDF önizleme (`Anadolu Aktarma Sistemleri A.Ş.`, `219.779,04 TL`), sade/admin ayrımı ve 4 rolün tamamında `375x812` `Çıkış Yap` tıklaması doğrulandı.
   - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **153 passed in 228.20s (0:03:48)** (`0` hata).
-- [ ] Phase 5 — Dürüst AI değerlendirmesi (plan hazırlanıyor)
+- [ ] **Phase 5 — Dürüst AI değerlendirmesi**
+  - [x] **Parça 5A** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase5a): provider setting and honest offline evaluation`)*:
+    - **Sabit soru seti (ilk çalıştırmadan önce ayrı commit edildi — `a97f15f`):** `data/eval/fixed_eval_questions.json` (`24` erişim, `16` çıkarım, `10` cevap yok = `50` soru) + `data/eval/extra_contracts/` (`3` eval-only dosya, `10` farklı ifade edilmiş madde). Sonuçlar görüldükten sonra hiçbir soru, eşik veya kavram grubu değiştirilmedi. **CUAD indirilmedi.**
+    - **Resmi model güncellemesi:** `gemini-2.5-flash` 1 Aralık 2026'da kapatılıp otomatik `gemini-3.5-flash-lite` modeline yönlendirildiğinden [settings.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/config/settings.py) ve [.env.example](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/.env.example) **`gemini-3.5-flash-lite`** olarak güncellendi (`models/gemini-embedding-001` aktif & kararlı). [contract_agent.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/agents/contract_agent.py) `include_raw=True` ile gerçekte yanıt veren model adını (`response_metadata['model_name']`) denetim günlüğüne yazıyor.
+    - **Sağlayıcı ayarı, çalışma anı fallback, zaman aşımı ve canlı guardrail:**
+      - [store.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/rag/store.py): `collection_name_for_provider` + `FallbackContractStore` — `embed_query` anlık koptuğunda o istek için yerel indekse düşer, Gemini düzelince otomatik geri döner; programlama hatalarını (`TypeError` vb.) gizlemez.
+      - [llm_factory.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/config/llm_factory.py) & [embeddings.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/rag/embeddings.py): `timeout=12.0, max_retries=1` / `request_options={"timeout": 12.0}`, `_sanitize_error_message` (anahtarsız log), `is_recoverable_provider_error`.
+      - [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py), [index.html](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/index.html), [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) (`?v=14`): Fallback durumu `#fallbackStatusBanner` ile arayüzde sade Türkçe gösteriliyor.
+      - [contract_agent.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/agents/contract_agent.py): Canlı mod doğrulayıcıları (`_extract_tr_word_numbers`, `_live_text_supports_discount`, `_live_text_supports_payment_days`) yazı ile yazılan Türkçe sayıları da destekliyor; metinle uyuşmayan oran/eşik/vade uygulanmıyor ve uyarı ekleniyor.
+      - [DEMO_SENARYOSU.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/DEMO_SENARYOSU.md): Sunum için `EMBEDDING_PROVIDER=local` eklendi.
+      - [EVAL_RAPORU.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/EVAL_RAPORU.md): Çıkarım mevcut (`6/6`) ve yeni eval-only (`2/10`) ayrı gösterildi; `RET-22` ve `RET-23` tartışmalı notu eklendi (soru ve puanlara dokunulmadı).
+      - [conftest.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/conftest.py): Tüm pytest testleri `EMBEDDING_PROVIDER=local` ile sabitlendi.
+    - **Dürüst çevrimdışı ölçüm (kural tabanlı / çevrimdışı — `local-deterministic-256` | Gemini: `ölçülmedi`):**
+      - Erişim (`24`): Rank1=`13`, Top5=`18`, Wrong=`1`, Missed=`5`, **Süresi dolmuş=`0`**, **Çapraz şirket=`0`**.
+      - Çıkarım (`16`): Mevcut **`6/6`**, yeni farklı ifadeli **`2/10`** (toplam `8` doğru, `2` yanlış, `6` kaçırılan).
+      - Cevap Yok (`10`): Correct=`7`, Wrong=`3`, **Süresi dolmuş=`0`**, **Çapraz şirket=`0`**.
+    - **Testler:** [test_phase5a_provider_and_eval.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase5a_provider_and_eval.py) (`7/7`) + [test_phase5a_review_fixes.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase5a_review_fixes.py) (`3/3`).
+      - `.\.venv\Scripts\pytest.exe -q` → **163 passed in 230.34s (0:03:50)** (`0` hata).
+  - [ ] **Parça 5B** — Canlı Gemini ölçümü (kullanıcı `.env` anahtarı ekleyip onay verince) ve `README.md` düzeltmeleri
 
 ## Nasıl Devam Edilir?
 1. Yeni sohbet açıldığında önce bu dosyayı (`PROGRESS.md`) oku.

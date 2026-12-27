@@ -140,10 +140,13 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
     def __init__(self, api_key: str, model_name: str = "models/gemini-embedding-001") -> None:
         from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
+        from src.config.llm_factory import DEFAULT_GEMINI_TIMEOUT_SECONDS
+
         self._model_name = model_name
         self._client = GoogleGenerativeAIEmbeddings(
             model=model_name,
             google_api_key=api_key,
+            request_options={"timeout": DEFAULT_GEMINI_TIMEOUT_SECONDS},
         )
         self._cached_dim: Optional[int] = None
 
