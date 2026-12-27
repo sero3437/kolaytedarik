@@ -176,6 +176,9 @@ class ApprovalDecision(BaseModel):
     approver_name: Optional[str] = Field(default=None, description="Onaylayan veya reddeden yetkili")
     approver_user_id: Optional[str] = Field(default=None, description="Onaylayan yetkilinin benzersiz user_id değeri")
     comment: Optional[str] = Field(default=None, description="Yetkili notu / gerekçesi")
+    override_reason: Optional[str] = Field(default=None, description="Alternatif tedarikçi seçildiyse zorunlu gerekçe")
+    approved_supplier_id: Optional[str] = Field(default=None, description="Onay anında sabitlenen tedarikçi kodu")
+    approved_grand_total: Optional[float] = Field(default=None, description="Onay anında sabitlenen KDV dahil toplam")
     decided_at: Optional[str] = Field(default=None, description="Karar zaman damgası")
 
 

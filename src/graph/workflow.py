@@ -47,7 +47,7 @@ from src.observability.tracer import WorkflowTracer
 from src.rag.embeddings import LocalDeterministicEmbeddingProvider
 from src.rag.ingest import ingest_contracts
 from src.rag.store import ContractSearchStore
-from src.schemas import ApprovalDecision, ProcurementState, create_initial_state
+from src.schemas import ApprovalDecision, ProcurementState, PurchaseRecommendation, create_initial_state
 from src.security.tenant_context import (
     TenantContext,
     authorize_approval,
@@ -208,11 +208,18 @@ def build_procurement_graph(
         # Kullanıcı Command(resume=...) gönderdiğinde bu satır insan kararını döndürerek devam eder.
         human_response = interrupt(approval_payload)
 
+        approved_recommendation = None
+        override_reason = None
+        approved_supplier_id = None
+        approved_grand_total = None
         if isinstance(human_response, ApprovalDecision):
             decision = human_response.status
             approver_name = (human_response.approver_name or "Yetkili").strip()
             approver_user_id = human_response.approver_user_id
             comment = human_response.comment
+            override_reason = human_response.override_reason
+            approved_supplier_id = human_response.approved_supplier_id
+            approved_grand_total = human_response.approved_grand_total
             decided_at = human_response.decided_at or datetime.now(timezone.utc).isoformat()
         elif isinstance(human_response, dict):
             raw_decision = human_response.get("decision") or human_response.get("status")
@@ -225,6 +232,14 @@ def build_procurement_graph(
             approver_name = str(human_response.get("approver_name") or "Yetkili").strip()
             approver_user_id = human_response.get("approver_user_id")
             comment = human_response.get("comment")
+            override_reason = human_response.get("override_reason")
+            approved_supplier_id = human_response.get("approved_supplier_id")
+            approved_grand_total = human_response.get("approved_grand_total")
+            raw_rec = human_response.get("approved_recommendation")
+            if isinstance(raw_rec, PurchaseRecommendation):
+                approved_recommendation = raw_rec
+            elif isinstance(raw_rec, dict):
+                approved_recommendation = PurchaseRecommendation(**raw_rec)
             decided_at = human_response.get("decided_at") or datetime.now(timezone.utc).isoformat()
         else:
             raise ValueError("Yetkili yanıtı geçerli bir sözlük (dict) veya ApprovalDecision olmalıdır.")
@@ -234,18 +249,25 @@ def build_procurement_graph(
             approver_name=approver_name,
             approver_user_id=approver_user_id,
             comment=comment,
+            override_reason=override_reason,
+            approved_supplier_id=approved_supplier_id,
+            approved_grand_total=approved_grand_total,
             decided_at=decided_at,
         )
         decision_label = "ONAYLANDI" if decision == "approved" else "REDDEDİLDİ"
         comment_note = f" Not: {comment}" if comment else ""
 
-        return {
+        update_payload = {
             "approval": approval_obj,
             "current_step": f"human_{decision}",
             "audit_log": [
                 f"İnsan Onayı ({decision_label}): Yetkili='{approver_name}'.{comment_note}"
             ],
         }
+        # Onaylanan recommendation atomik olarak state'e yazılır; başarısız çağrılar checkpoint'i kirletmez
+        if decision == "approved" and approved_recommendation is not None:
+            update_payload["recommendation"] = approved_recommendation
+        return update_payload
 
     def logistics_node(state: ProcurementState) -> dict:
         return run_logistics_agent(state=state, repo=repo, llm=llm)
@@ -405,6 +427,11 @@ def resume_procurement_approval(
     context: Optional[TenantContext] = None,
     trace_id: Optional[str] = None,
     approver_user_id: Optional[str] = None,
+    approved_recommendation: Optional[PurchaseRecommendation] = None,
+    approved_supplier_id: Optional[str] = None,
+    approved_grand_total: Optional[float] = None,
+    override_reason: Optional[str] = None,
+    allow_logistics_retry: bool = False,
 ) -> ProcurementState:
     """
     Duraklatılmış bir satın alma oturumunu (thread_id) Cross-Tenant ve opsiyonel
@@ -434,10 +461,18 @@ def resume_procurement_approval(
             f"şirketine ait; '{tenant_id}' yetkilisi onay/red veremez!"
         )
 
-    # 3. KONTROL: Süreç gerçekten 'human_approval' duraklatma noktasında bekliyor mu?
-    # Zaten tamamlanmış veya reddedilmiş bir oturuma ikinci kez onay verilmesini engeller.
+    # 3. KONTROL: Süreç gerçekten 'human_approval' duraklatma noktasında mı?
+    # İstisna: Oturum DB'de hâlâ 'awaiting_approval' ve PO yoksa (allow_logistics_retry=True),
+    # snapshot.next hangi değerde olursa olsun ('logistics', (), vb.) henüz sipariş yazılmadığı
+    # için yeni karar human_approval çıktısı olarak üzerine yazılır ve yeniden yürütülür.
     next_nodes = snapshot.next or ()
-    if "human_approval" not in next_nodes:
+    in_human_approval = "human_approval" in next_nodes
+    can_reapply_decision = (
+        allow_logistics_retry
+        and not in_human_approval
+        and snapshot.values.get("logistics_order") is None
+    )
+    if not in_human_approval and not can_reapply_decision:
         raise ValueError(
             f"'{thread_id}' süreci şu anda yetkili onayı beklemiyor "
             f"(mevcut durum: {snapshot.values.get('status')})."
@@ -451,16 +486,57 @@ def resume_procurement_approval(
     if not approver_name or not approver_name.strip():
         raise ValueError("Yetkili adı (approver_name) boş olamaz.")
 
+    if can_reapply_decision:
+        approval_obj = ApprovalDecision(
+            status=decision,
+            approver_name=approver_name.strip(),
+            approver_user_id=approver_user_id,
+            comment=comment,
+            override_reason=override_reason,
+            approved_supplier_id=approved_supplier_id,
+            approved_grand_total=approved_grand_total,
+            decided_at=datetime.now(timezone.utc).isoformat(),
+        )
+        decision_label = "ONAYLANDI" if decision == "approved" else "REDDEDİLDİ"
+        comment_note = f" Not: {comment}" if comment else ""
+        state_update: dict = {
+            "approval": approval_obj,
+            "current_step": f"human_{decision}",
+            "audit_log": [
+                f"İnsan Onayı ({decision_label}): Yetkili='{approver_name.strip()}'.{comment_note}"
+            ],
+        }
+        if decision == "approved" and approved_recommendation is not None:
+            state_update["recommendation"] = (
+                approved_recommendation
+                if isinstance(approved_recommendation, PurchaseRecommendation)
+                else PurchaseRecommendation(**approved_recommendation)
+            )
+        # as_node="human_approval": onay -> logistics (yeni kararla), red -> reject_order (sipariş yok)
+        graph.update_state(config, state_update, as_node="human_approval")
+        return graph.invoke(None, config=config)
+
     # Command(resume=...): interrupt() ile durdurulan grafı verilen yetkili kararıyla uyandırır
+    resume_payload: dict = {
+        "decision": decision,
+        "approver_name": approver_name.strip(),
+        "approver_user_id": approver_user_id,
+        "comment": comment,
+    }
+    if override_reason is not None:
+        resume_payload["override_reason"] = override_reason
+    if approved_supplier_id is not None:
+        resume_payload["approved_supplier_id"] = approved_supplier_id
+    if approved_grand_total is not None:
+        resume_payload["approved_grand_total"] = approved_grand_total
+    if approved_recommendation is not None:
+        resume_payload["approved_recommendation"] = (
+            approved_recommendation.model_dump()
+            if isinstance(approved_recommendation, PurchaseRecommendation)
+            else approved_recommendation
+        )
     return graph.invoke(
-        Command(
-            resume={
-                "decision": decision,
-                "approver_name": approver_name.strip(),
-                "approver_user_id": approver_user_id,
-                "comment": comment,
-            }
-        ),
+        Command(resume=resume_payload),
         config=config,
     )
 

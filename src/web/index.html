@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ProcureAI — Satın Alma Yönetimi</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -31,6 +31,10 @@
         <a href="/contracts" class="nav-item" data-route="/contracts">
           <span class="nav-icon">§</span>
           <span>Sözleşmeler</span>
+        </a>
+        <a href="/history" class="nav-item hidden" data-route="/history">
+          <span class="nav-icon">◷</span>
+          <span>Karar Geçmişi</span>
         </a>
         <a href="/eval" class="nav-item" data-route="/eval">
           <span class="nav-icon">✓</span>
@@ -354,6 +358,47 @@
           </section>
         </section>
 
+        <!-- SAYFA: KARAR GEÇMİŞİ (/history — Yalnızca Onay Yetkilisi ve Yönetici) -->
+        <section id="page-history" class="page-view hidden">
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Karar ve İşlem Geçmişi</h2>
+                <p class="panel-desc">Talep başlatma, onay, red, tedarikçi değişikliği, teslim alma ve iptal kayıtları</p>
+              </div>
+              <div class="action-row">
+                <select id="historyFilterSelect" aria-label="Geçmiş filtresi">
+                  <option value="all">Tüm Kayıtlar</option>
+                  <option value="workflow_started">Talep Oluşturuldu</option>
+                  <option value="workflow_approved">Onaylandı</option>
+                  <option value="workflow_rejected">Reddedildi</option>
+                  <option value="supplier_changed">Tedarikçi Değiştirildi</option>
+                  <option value="order_received">Teslim Alındı</option>
+                  <option value="workflow_stale_cancelled">Güncelliğini Yitirdi</option>
+                  <option value="workflow_failed">Teklif Alınamadı</option>
+                </select>
+                <button id="refreshHistoryBtn" class="btn btn-secondary btn-sm" type="button">Yenile</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Tarih</th>
+                    <th>İşlem</th>
+                    <th>Ürün</th>
+                    <th>İşlemi Yapan</th>
+                    <th>Detay / Gerekçe</th>
+                  </tr>
+                </thead>
+                <tbody id="historyTableBody">
+                  <tr><td colspan="5" class="muted">Karar geçmişi yükleniyor...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
         <!-- SAYFA 5: ADMİN-ONLY KULLANICILAR (/users) -->
         <section id="page-users" class="page-view hidden">
           <div id="tempPasswordBox" class="alert success hidden" role="status">
@@ -568,6 +613,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

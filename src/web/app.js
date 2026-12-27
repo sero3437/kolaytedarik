@@ -15,6 +15,11 @@ const ROUTES = {
     title: "Sözleşmeler",
     subtitle: "Tedarikçi sözleşme arşivi ve arama",
   },
+  "/history": {
+    id: "page-history",
+    title: "Karar Geçmişi",
+    subtitle: "Talep, onay, red, tedarikçi değişikliği ve teslim kayıtları",
+  },
   "/eval": {
     id: "page-eval",
     title: "Sistem Testleri",
@@ -44,6 +49,34 @@ function formatMoneyTR(value, currency = "TRY") {
   }).format(Number(value));
   const unit = String(currency || "TRY").toUpperCase() === "TRY" ? "TL" : String(currency).toUpperCase();
   return `${formatted} ${unit}`;
+}
+
+function formatDateTimeTR(value) {
+  if (!value) return "Bilinmiyor";
+  const raw = String(value).trim();
+  // Saat dilimi eki yoksa UTC kabul et; arayüzde daima Europe/Istanbul (DD.MM.YYYY HH:MM) göster
+  const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(raw);
+  const dt = new Date(hasTz ? raw : `${raw}Z`);
+  if (Number.isNaN(dt.getTime())) return raw;
+  const parts = new Intl.DateTimeFormat("tr-TR", {
+    timeZone: "Europe/Istanbul",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(dt);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+  return `${get("day")}.${get("month")}.${get("year")} ${get("hour")}:${get("minute")}`;
+}
+
+function formatDateTR(value) {
+  if (!value) return "Bilinmiyor";
+  const raw = String(value).trim();
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) return `${m[3]}.${m[2]}.${m[1]}`;
+  return formatDateTimeTR(raw).slice(0, 10);
 }
 
 function humanizeErrorMessage(msg) {
@@ -96,6 +129,8 @@ const state = {
   mustChangePassword: false,
   decisionInFlight: false,
   pendingConfirm: null,
+  selectedSuppliers: {},
+  historyEvents: [],
   useLiveLlm: false,
   geminiConfigured: false,
   activeThreadId: null,
@@ -206,6 +241,9 @@ const els = {
   tempPasswordEmail: document.getElementById("tempPasswordEmail"),
   tempPasswordValue: document.getElementById("tempPasswordValue"),
   tempPasswordDismissBtn: document.getElementById("tempPasswordDismissBtn"),
+  historyTableBody: document.getElementById("historyTableBody"),
+  historyFilterSelect: document.getElementById("historyFilterSelect"),
+  refreshHistoryBtn: document.getElementById("refreshHistoryBtn"),
 };
 
 function escapeHtml(value) {
@@ -268,9 +306,12 @@ function updateSidebarIdentity() {
   if (els.liveLlmPill) els.liveLlmPill.classList.toggle("hidden", !isAdmin);
   if (els.adminTechDetails) els.adminTechDetails.classList.toggle("hidden", !isAdmin);
 
-  // Admin'e özel menü öğelerini diğer rollerden gizle
+  // Yetkiye göre menü öğelerini göster/gizle
+  const isApproverOrAdmin = state.role === "approver" || state.role === "admin";
+  const historyNav = document.querySelector('.nav-item[data-route="/history"]');
   const evalNav = document.querySelector('.nav-item[data-route="/eval"]');
   const usersNav = document.querySelector('.nav-item[data-route="/users"]');
+  if (historyNav) historyNav.classList.toggle("hidden", !isApproverOrAdmin);
   if (evalNav) evalNav.classList.toggle("hidden", !isAdmin);
   if (usersNav) usersNav.classList.toggle("hidden", !isAdmin);
 
@@ -328,17 +369,22 @@ function clearAuthSession() {
   state.baseTenantId = null;
   state.userId = null;
   state.mustChangePassword = false;
+  state.selectedSuppliers = {};
+  state.historyEvents = [];
   localStorage.removeItem("procureai_token");
   localStorage.removeItem("procureai_session");
   hideTempPasswordBox();
   if (els.usersTableBody) {
     els.usersTableBody.innerHTML = "";
   }
+  if (els.historyTableBody) {
+    els.historyTableBody.innerHTML = "";
+  }
   if (els.forcePasswordOverlay) {
     els.forcePasswordOverlay.classList.add("hidden");
   }
   els.loginOverlay.classList.remove("hidden");
-  if (state.route === "/users" || state.route === "/eval") {
+  if (state.route === "/users" || state.route === "/eval" || state.route === "/history") {
     state.route = "/";
     if (window.location.pathname !== "/") {
       window.history.pushState({}, "", "/");
@@ -550,8 +596,16 @@ async function adminImpersonate(targetRole, targetTenantId = null) {
       }),
     });
     applyAuthSession(data);
+    state.selectedSuppliers = {};
     await loadDashboard();
     if (state.route === "/contracts") await loadContracts();
+    if (state.route === "/history") {
+      if (state.role === "approver" || state.role === "admin") {
+        await loadHistory();
+      } else {
+        navigateTo("/", false);
+      }
+    }
   } catch (err) {
     showAlert(err.message, "error");
   }
@@ -559,8 +613,13 @@ async function adminImpersonate(targetRole, targetTenantId = null) {
 
 function navigateTo(route, push = true) {
   let target = ROUTES[route] ? route : "/";
-  // Admin dışı kullanıcılar /eval ve /users sayfalarına erişemez
-  if (state.token && state.role !== "admin" && (target === "/users" || target === "/eval")) {
+  // Admin dışı kullanıcılar /eval ve /users; operator/viewer /history sayfasına erişemez
+  const isApproverOrAdmin = state.role === "approver" || state.role === "admin";
+  if (
+    state.token &&
+    ((state.role !== "admin" && (target === "/users" || target === "/eval")) ||
+      (!isApproverOrAdmin && target === "/history"))
+  ) {
     target = "/";
     if (window.location.pathname !== "/") {
       window.history.replaceState({}, "", "/");
@@ -585,6 +644,8 @@ function navigateTo(route, push = true) {
   if (state.mustChangePassword) return;
   if (target === "/contracts") {
     loadContracts().catch((e) => showAlert(e.message, "error"));
+  } else if (target === "/history" && isApproverOrAdmin) {
+    loadHistory().catch((e) => showAlert(humanizeErrorMessage(e.message), "error"));
   } else if (target === "/eval" && !state.evalLoaded && state.role === "admin") {
     runEvalSuiteUi().catch((e) => showAlert(e.message, "error"));
   } else if (target === "/users" && state.role === "admin") {
@@ -775,8 +836,8 @@ function renderOrders(orders) {
         <td>${escapeHtml(o.supplier_id)}</td>
         <td>${escapeHtml(o.quantity)} adet</td>
         <td><strong>${escapeHtml(o.grand_total)} ${escapeHtml(o.currency)}</strong></td>
-        <td>${escapeHtml(o.estimated_delivery_date)}</td>
-        <td class="muted">${escapeHtml(String(o.created_at).slice(0, 19).replace("T", " "))}</td>
+        <td>${escapeHtml(formatDateTR(o.estimated_delivery_date))}</td>
+        <td class="muted">${escapeHtml(formatDateTimeTR(o.created_at))}</td>
         <td>${statusBadgeHtml(o.status)}</td>
         <td>
           <div class="action-row">
@@ -828,16 +889,66 @@ function renderSessionPills() {
   });
 }
 
-function buildTradeoffHtml(rec, inv) {
-  const compared = (rec.compared_suppliers || []).filter(
+function getEligibleSuppliers(rec) {
+  if (!rec) return [];
+  return (rec.compared_suppliers || []).filter(
     (c) => (c.status === "selected" || c.status === "alternative") && c.grand_total !== null && c.grand_total !== undefined
   );
+}
+
+function getSelectedSupplierView(session) {
+  const rec = session?.recommendation;
+  if (!rec) return null;
+  const cost = rec.cost_breakdown || {};
+  const currency = cost.currency || "TRY";
+  const eligible = getEligibleSuppliers(rec);
+  const chosenId = state.selectedSuppliers[session.thread_id] || rec.selected_supplier_id;
+  const chosen = eligible.find((c) => c.supplier_id === chosenId);
+
+  if (!chosen || chosen.supplier_id === rec.selected_supplier_id) {
+    return {
+      supplierId: rec.selected_supplier_id,
+      supplierName: rec.selected_supplier_name,
+      leadTimeDays: rec.expected_delivery_days,
+      grandTotal: cost.grand_total,
+      discountRate: Number(cost.discount_rate || 0),
+      discountAmount: Number(cost.discount_amount || 0),
+      currency,
+      isOverride: false,
+      originalSupplierName: rec.selected_supplier_name,
+      originalGrandTotal: cost.grand_total,
+      eligible,
+    };
+  }
+
+  const qty = Number(rec.quantity || 0);
+  const subtotal = Math.round(Number(chosen.unit_price) * qty * 100) / 100;
+  const discRate = Number(chosen.discount_rate || 0);
+  const discAmount = Math.round(subtotal * (discRate / 100) * 100) / 100;
+  return {
+    supplierId: chosen.supplier_id,
+    supplierName: chosen.supplier_name,
+    leadTimeDays: chosen.lead_time_days,
+    grandTotal: chosen.grand_total,
+    discountRate: discRate,
+    discountAmount: discAmount,
+    currency,
+    isOverride: true,
+    originalSupplierName: rec.selected_supplier_name,
+    originalGrandTotal: cost.grand_total,
+    eligible,
+  };
+}
+
+function buildTradeoffHtml(rec, inv, activeSupplierId = null) {
+  const compared = getEligibleSuppliers(rec);
   if (compared.length < 2) return "";
   const currency = rec.cost_breakdown?.currency || "TRY";
   const cheapest = [...compared].sort((a, b) => Number(a.grand_total) - Number(b.grand_total))[0];
   const fastest = [...compared].sort((a, b) => Number(a.lead_time_days) - Number(b.lead_time_days))[0];
   if (cheapest.supplier_id === fastest.supplier_id) return "";
 
+  const currentId = activeSupplierId || rec.selected_supplier_id;
   const daysOut = inv?.days_until_stockout;
   const stockNote = (days) => {
     if (daysOut === null || daysOut === undefined) return "stok süresi bilinmiyor";
@@ -848,10 +959,10 @@ function buildTradeoffHtml(rec, inv) {
 
   return `
     <div class="tradeoff-row">
-      <div class="tradeoff-pill ${cheapest.supplier_id === rec.selected_supplier_id ? "recommended" : ""}">
+      <div class="tradeoff-pill ${cheapest.supplier_id === currentId ? "recommended" : ""}">
         <strong>Ucuz Seçenek:</strong> ${escapeHtml(cheapest.supplier_name)} — ${escapeHtml(cheapest.lead_time_days)} günde gelir, ${stockNote(cheapest.lead_time_days)} (${escapeHtml(formatMoneyTR(cheapest.grand_total, currency))})
       </div>
-      <div class="tradeoff-pill ${fastest.supplier_id === rec.selected_supplier_id ? "recommended" : ""}">
+      <div class="tradeoff-pill ${fastest.supplier_id === currentId ? "recommended" : ""}">
         <strong>Hızlı Seçenek:</strong> ${escapeHtml(fastest.supplier_name)} — ${escapeHtml(fastest.lead_time_days)} günde gelir, ${stockNote(fastest.lead_time_days)}${escapeHtml(diffText)}
       </div>
     </div>`;
@@ -860,25 +971,38 @@ function buildTradeoffHtml(rec, inv) {
 function openConfirmDecisionModal(session, decision) {
   if (!session || !session.recommendation) return;
   const rec = session.recommendation;
-  const cost = rec.cost_breakdown;
+  const view = getSelectedSupplierView(session);
   const isApprove = decision === "approved";
-  state.pendingConfirm = { threadId: session.thread_id, decision, session };
+  const needsOverrideReason = isApprove && view && view.isOverride;
+  state.pendingConfirm = { threadId: session.thread_id, decision, session, view };
 
   els.confirmModalTitle.textContent = isApprove ? "Siparişi Onayla" : "Siparişi Reddet";
-  els.confirmModalSubtitle.textContent = isApprove
+  els.confirmModalSubtitle.textContent = needsOverrideReason
+    ? "Önerilen tedarikçi yerine farklı bir tedarikçi seçtiniz; gerekçe yazmanız zorunludur."
+    : isApprove
     ? "Onayladığınızda resmi sipariş kaydı oluşturulacaktır."
     : "Reddetme için kısa bir gerekçe yazmanız zorunludur.";
+  const origNote = needsOverrideReason
+    ? `<div style="margin-top:4px; font-size:12px;" class="muted"><strong>İlk öneri:</strong> ${escapeHtml(view.originalSupplierName)} (${escapeHtml(formatMoneyTR(view.originalGrandTotal, view.currency))})</div>`
+    : "";
   els.confirmModalSummary.innerHTML = `
     <div><strong>Ürün:</strong> ${escapeHtml(session.product_name || "Bilinmiyor")} (${rec.quantity ?? "Bilinmiyor"} adet)</div>
-    <div><strong>Tedarikçi:</strong> ${escapeHtml(rec.selected_supplier_name || "Bilinmiyor")}</div>
-    <div><strong>Teslim Süresi:</strong> ${rec.expected_delivery_days !== null && rec.expected_delivery_days !== undefined ? `${escapeHtml(rec.expected_delivery_days)} gün` : "Bilinmiyor"}</div>
-    <div><strong>Toplam Tutar (KDV dahil):</strong> ${escapeHtml(cost ? formatMoneyTR(cost.grand_total, cost.currency) : "Bilinmiyor")}</div>
+    <div><strong>Tedarikçi:</strong> ${escapeHtml(view?.supplierName || "Bilinmiyor")}</div>
+    <div><strong>Teslim Süresi:</strong> ${view?.leadTimeDays !== null && view?.leadTimeDays !== undefined ? `${escapeHtml(view.leadTimeDays)} gün` : "Bilinmiyor"}</div>
+    <div><strong>Toplam Tutar (KDV dahil):</strong> ${escapeHtml(view ? formatMoneyTR(view.grandTotal, view.currency) : "Bilinmiyor")}</div>
+    ${origNote}
   `;
-  els.confirmCommentLabel.textContent = isApprove ? "Not (isteğe bağlı)" : "Reddetme Gerekçesi (zorunlu)";
+  els.confirmCommentLabel.textContent = !isApprove
+    ? "Reddetme Gerekçesi (zorunlu)"
+    : needsOverrideReason
+    ? "Tedarikçi Değişiklik Gerekçesi (zorunlu)"
+    : "Not (isteğe bağlı)";
   els.confirmDecisionComment.value = "";
-  els.confirmDecisionComment.placeholder = isApprove
-    ? "İsteğe bağlı kısa bir not..."
-    : "Örn. Bu hafta bütçe donduruldu.";
+  els.confirmDecisionComment.placeholder = !isApprove
+    ? "Örn. Bu hafta bütçe donduruldu."
+    : needsOverrideReason
+    ? "Örn. Stok bitmeden hızlı teslimat için bu tedarikçi seçildi."
+    : "İsteğe bağlı kısa bir not...";
   els.confirmModalError.classList.add("hidden");
   els.confirmModalError.textContent = "";
   els.confirmSubmitBtn.textContent = isApprove ? "Evet, Onayla" : "Evet, Reddet";
@@ -912,20 +1036,20 @@ function renderActiveSession() {
       .map((s) => {
         const rec = s.recommendation;
         const inv = s.inventory_analysis;
-        const cost = rec?.cost_breakdown;
+        const view = getSelectedSupplierView(s);
         const productName = s.product_name || inv?.product_name || "Bilinmiyor";
         const qtyText = rec?.quantity !== undefined && rec?.quantity !== null ? `${escapeHtml(rec.quantity)} adet` : "Bilinmiyor";
         const stockDays = inv?.days_until_stockout;
         const stockText = inv
           ? `${escapeHtml(inv.current_stock)} adet kaldı${stockDays !== null && stockDays !== undefined ? `, ~${String(stockDays).replace(".", ",")} günde bitecek` : " (tükenme süresi: Bilinmiyor)"}`
           : "Bilinmiyor";
-        const supplierText = rec?.selected_supplier_name
-          ? `${escapeHtml(rec.selected_supplier_name)}${rec.expected_delivery_days ? ` (${escapeHtml(rec.expected_delivery_days)} günde teslim)` : ""}`
+        const supplierText = view?.supplierName
+          ? `${escapeHtml(view.supplierName)}${view.leadTimeDays ? ` (${escapeHtml(view.leadTimeDays)} günde teslim)` : ""}`
           : "Bilinmiyor";
-        const totalText = cost ? formatMoneyTR(cost.grand_total, cost.currency) : "Bilinmiyor";
-        const savingText = cost
-          ? Number(cost.discount_amount || 0) > 0
-            ? `${formatMoneyTR(cost.discount_amount, cost.currency)} tasarruf (%${String(cost.discount_rate).replace(".", ",")} sözleşme indirimi)`
+        const totalText = view ? formatMoneyTR(view.grandTotal, view.currency) : "Bilinmiyor";
+        const savingText = view
+          ? view.discountAmount > 0
+            ? `${formatMoneyTR(view.discountAmount, view.currency)} tasarruf (%${String(view.discountRate).replace(".", ",")} sözleşme indirimi)`
             : "Ek indirim yok"
           : "Bilinmiyor";
         const rejectImpact =
@@ -935,6 +1059,24 @@ function renderActiveSession() {
 
         const isOwnBlocked = s.is_mine && !canSelfApproveDemo;
         const showButtons = canApproveRole && !isOwnBlocked && rec;
+        const supplierSelectHtml =
+          showButtons && view && view.eligible.length > 1
+            ? `<div class="supplier-override-row">
+                 <label class="muted" style="font-size:11px;">Tedarikçi seç:</label>
+                 <select class="supplier-override-select" data-thread="${escapeHtml(s.thread_id)}" aria-label="Tedarikçi seçimi">
+                   ${view.eligible
+                     .map((c) => {
+                       const tag = c.status === "selected" ? "Önerilen" : "Alternatif";
+                       return `<option value="${escapeHtml(c.supplier_id)}" ${c.supplier_id === view.supplierId ? "selected" : ""}>${tag}: ${escapeHtml(c.supplier_name)} — ${escapeHtml(c.lead_time_days)} gün — ${escapeHtml(formatMoneyTR(c.grand_total, view.currency))}</option>`;
+                     })
+                     .join("")}
+                 </select>
+               </div>`
+            : "";
+        const overrideBadge =
+          view && view.isOverride
+            ? `<span class="badge badge-info" style="margin-left:6px;">Alternatif seçildi</span>`
+            : "";
         const actionsHtml = showButtons
           ? `<div style="display:flex; gap:10px; flex-wrap:wrap;">
                <button class="btn btn-success card-approve-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${state.decisionInFlight ? "disabled" : ""}>Onayla</button>
@@ -946,11 +1088,17 @@ function renderActiveSession() {
                 : "Onay yetkisi yalnızca Onay Yetkilisi ve Yönetici rollerindedir."
             }</span>`;
 
+        const actionNote = view && view.isOverride
+          ? `İlk öneri ${escapeHtml(view.originalSupplierName)} (${escapeHtml(formatMoneyTR(view.originalGrandTotal, view.currency))}) yerine ${escapeHtml(view.supplierName)} seçildi; onayda gerekçe istenecektir.`
+          : rec
+          ? escapeHtml(rec.justification)
+          : "Teklif özeti bulunmuyor.";
+
         return `
           <article class="approval-hero-card" data-thread="${escapeHtml(s.thread_id)}">
             <div class="approval-card-head">
               <div>
-                <h3 class="approval-product-title">${escapeHtml(productName)}</h3>
+                <h3 class="approval-product-title">${escapeHtml(productName)}${overrideBadge}</h3>
                 <div class="muted" style="font-size:12.5px;">${escapeHtml(s.is_mine ? "Başlattığınız talep onay bekliyor" : "Onayınızı bekleyen satın alma talebi")}</div>
               </div>
               <span class="badge badge-warning">Onay Bekliyor</span>
@@ -968,6 +1116,7 @@ function renderActiveSession() {
               <div class="approval-fact">
                 <span class="approval-fact-label">Kimden alınıyor?</span>
                 <span class="approval-fact-value">${supplierText}</span>
+                ${supplierSelectHtml}
               </div>
               <div class="approval-fact">
                 <span class="approval-fact-label">Toplam tutar (KDV dahil)</span>
@@ -983,16 +1132,22 @@ function renderActiveSession() {
               </div>
             </div>
 
-            ${rec ? buildTradeoffHtml(rec, inv) : ""}
+            ${rec ? buildTradeoffHtml(rec, inv, view?.supplierId) : ""}
 
             <div class="approval-actions-bar">
-              <span class="muted" style="font-size:12.5px;">${rec ? escapeHtml(rec.justification) : "Teklif özeti bulunmuyor."}</span>
+              <span class="muted" style="font-size:12.5px;">${actionNote}</span>
               ${actionsHtml}
             </div>
           </article>`;
       })
       .join("");
 
+    els.hitlContainer.querySelectorAll(".supplier-override-select").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        state.selectedSuppliers[sel.dataset.thread] = sel.value;
+        renderActiveSession();
+      });
+    });
     els.hitlContainer.querySelectorAll(".card-approve-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sess = pendingSessions.find((x) => x.thread_id === btn.dataset.thread);
@@ -1319,7 +1474,82 @@ async function startWorkflow(productId) {
   }
 }
 
-async function sendDecision(threadId, decision, comment) {
+function historyBadgeHtml(action, label) {
+  const clsMap = {
+    workflow_started: "badge-info",
+    workflow_approved: "badge-success",
+    workflow_rejected: "badge-danger",
+    supplier_changed: "badge-purple",
+    order_received: "badge-success",
+    workflow_stale_cancelled: "badge-warning",
+    workflow_failed: "badge-danger",
+    workflow_recovered_completed: "badge-info",
+  };
+  return `<span class="badge ${clsMap[action] || "badge-neutral"}">${escapeHtml(label)}</span>`;
+}
+
+function renderHistoryTable() {
+  if (!els.historyTableBody) return;
+  const filter = els.historyFilterSelect?.value || "all";
+  const rows =
+    filter === "all"
+      ? state.historyEvents
+      : state.historyEvents.filter((ev) => ev.action === filter);
+
+  if (!rows.length) {
+    els.historyTableBody.innerHTML = `<tr><td colspan="5" class="muted">Gösterilecek karar kaydı bulunamadı.</td></tr>`;
+    return;
+  }
+
+  els.historyTableBody.innerHTML = rows
+    .map((ev) => {
+      const d = ev.details || {};
+      const dateStr = formatDateTimeTR(ev.created_at);
+      let detailParts = [];
+      if (ev.action === "supplier_changed") {
+        const origTotal = formatMoneyTR(d.original_grand_total, d.currency || "TRY");
+        const newTotal = formatMoneyTR(d.new_grand_total, d.currency || "TRY");
+        detailParts.push(
+          `<div class="history-change-note">${escapeHtml(d.original_supplier_name || "Bilinmiyor")} (${escapeHtml(origTotal)}) → ${escapeHtml(d.selected_supplier_name || "Bilinmiyor")} (${escapeHtml(newTotal)})</div>`
+        );
+      } else if ((ev.action === "workflow_approved" || ev.action === "workflow_recovered_completed") && d.supplier_name) {
+        const total = d.grand_total !== undefined ? ` — ${formatMoneyTR(d.grand_total, d.currency || "TRY")}` : "";
+        const poNote = d.order_id ? ` (${d.order_id})` : "";
+        detailParts.push(`<div><strong>${escapeHtml(d.supplier_name)}</strong>${escapeHtml(total)}${escapeHtml(poNote)}</div>`);
+      }
+      if (ev.reason) {
+        detailParts.push(`<div class="${ev.action === "workflow_failed" ? "" : "muted"}" style="${ev.action === "workflow_failed" ? "color:var(--danger);" : ""}">${escapeHtml(ev.reason)}</div>`);
+      }
+      if (!detailParts.length) {
+        detailParts.push(`<span class="muted">—</span>`);
+      }
+      return `
+        <tr>
+          <td class="muted" style="white-space:nowrap;">${escapeHtml(dateStr)}</td>
+          <td>${historyBadgeHtml(ev.action, ev.action_label)}</td>
+          <td><strong>${escapeHtml(ev.product_name || "—")}</strong></td>
+          <td>${escapeHtml(ev.actor_name || "Sistem")}</td>
+          <td>${detailParts.join("")}</td>
+        </tr>`;
+    })
+    .join("");
+}
+
+async function loadHistory() {
+  if (!state.token || (state.role !== "approver" && state.role !== "admin")) return;
+  if (!els.historyTableBody) return;
+  els.historyTableBody.innerHTML = `<tr><td colspan="5" class="muted">Karar geçmişi yükleniyor...</td></tr>`;
+  try {
+    const data = await apiRequest(`/api/tenants/${state.tenantId}/history`);
+    state.historyEvents = data.events || [];
+    renderHistoryTable();
+  } catch (err) {
+    els.historyTableBody.innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(humanizeErrorMessage(err.message))}</td></tr>`;
+    showAlert(humanizeErrorMessage(err.message), "error");
+  }
+}
+
+async function sendDecision(threadId, decision, comment, view = null) {
   if (state.decisionInFlight) return;
   clearDecisionFeedback();
   state.decisionInFlight = true;
@@ -1330,13 +1560,22 @@ async function sendDecision(threadId, decision, comment) {
   if (els.confirmCancelBtn) els.confirmCancelBtn.disabled = true;
   els.hitlContainer.querySelectorAll("button").forEach((b) => { b.disabled = true; });
   try {
+    const body = {
+      decision,
+      comment: comment || null,
+    };
+    if (decision === "approved" && view) {
+      body.selected_supplier_id = view.supplierId;
+      body.expected_grand_total = Number(view.grandTotal);
+      if (view.isOverride) {
+        body.override_reason = comment || "";
+      }
+    }
     const result = await apiRequest(`/api/workflows/${threadId}/decision`, {
       method: "POST",
-      body: JSON.stringify({
-        decision,
-        comment: comment || null,
-      }),
+      body: JSON.stringify(body),
     });
+    delete state.selectedSuppliers[threadId];
     state.decisionInFlight = false;
     closeConfirmDecisionModal();
     showDecisionFeedback(
@@ -1444,14 +1683,29 @@ if (els.confirmCancelBtn) els.confirmCancelBtn.addEventListener("click", closeCo
 if (els.confirmSubmitBtn) {
   els.confirmSubmitBtn.addEventListener("click", () => {
     if (!state.pendingConfirm) return;
-    const { threadId, decision } = state.pendingConfirm;
+    const { threadId, decision, view } = state.pendingConfirm;
     const comment = (els.confirmDecisionComment.value || "").trim();
     if (decision === "rejected" && !comment) {
       els.confirmModalError.textContent = "Siparişi reddetmek için lütfen kısa bir gerekçe yazın.";
       els.confirmModalError.classList.remove("hidden");
       return;
     }
-    sendDecision(threadId, decision, comment);
+    if (decision === "approved" && view && view.isOverride && !comment) {
+      els.confirmModalError.textContent = "Farklı bir tedarikçi seçtiğinizde gerekçe yazmanız zorunludur.";
+      els.confirmModalError.classList.remove("hidden");
+      return;
+    }
+    sendDecision(threadId, decision, comment, view);
+  });
+}
+
+if (els.historyFilterSelect) {
+  els.historyFilterSelect.addEventListener("change", renderHistoryTable);
+}
+if (els.refreshHistoryBtn) {
+  els.refreshHistoryBtn.addEventListener("click", () => {
+    clearAlert();
+    loadHistory();
   });
 }
 
@@ -1556,6 +1810,7 @@ if (state.token && savedSession) {
         .then(() => {
           if (state.route === "/users" && state.role === "admin") return loadUsers();
           if (state.route === "/contracts") return loadContracts();
+          if (state.route === "/history" && (state.role === "approver" || state.role === "admin")) return loadHistory();
           return null;
         })
         .catch(() => clearAuthSession());

@@ -29,7 +29,8 @@ import time
 # nedeniyle tarayıcıda engellenmesini önlemek için MIME tiplerini açıkça kaydediyoruz.
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -46,7 +47,13 @@ from src.config.settings import get_settings
 from src.db.repository import SQLiteRepository
 from src.db.seed import ensure_demo_users, seed_database, seed_database_if_empty
 from src.eval import run_evaluation_suite
-from src.schemas.models import ApprovalDecision, InventoryAnalysis
+from src.schemas.models import (
+    ApprovalDecision,
+    CostBreakdown,
+    InventoryAnalysis,
+    PurchaseRecommendation,
+)
+from src.tools.procurement_tools import create_procurement_tools
 from src.security.auth_utils import (
     DUMMY_PASSWORD_HASH,
     generate_temp_password,
@@ -64,6 +71,38 @@ from src.observability import WorkflowTracer
 from src.rag import LocalDeterministicEmbeddingProvider, ingest_contracts, load_all_contract_chunks
 from src.schemas import ProcurementState
 from src.security import ROLE_PERMISSIONS, RoleType, TenantContext, authorize_tenant_action
+
+# Türkiye kalıcı olarak UTC+3 (Europe/Istanbul) kullanır; Windows'ta tzdata yoksa UTC+3'e düşer
+try:
+    _ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
+except ZoneInfoNotFoundError:
+    _ISTANBUL_TZ = timezone(timedelta(hours=3))
+
+
+def _format_istanbul_datetime_tr(value: Optional[str]) -> str:
+    """UTC ISO zaman damgasını Europe/Istanbul saatinde DD.MM.YYYY HH:MM olarak biçimlendirir."""
+    if not value:
+        return "Bilinmiyor"
+    raw = str(value).strip()
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_ISTANBUL_TZ).strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return raw
+
+
+def _format_date_tr(value: Optional[str]) -> str:
+    """YYYY-MM-DD tarihini DD.MM.YYYY biçiminde döndürür."""
+    if not value:
+        return "Bilinmiyor"
+    raw = str(value).strip()
+    parts = raw.split("-")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        return f"{parts[2]}.{parts[1]}.{parts[0]}"
+    return raw
+
 
 # Proje içindeki src/web klasörünün kesin dosya yolu
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -85,6 +124,9 @@ class ApprovalDecisionRequest(BaseModel):
 
     decision: Literal["approved", "rejected"]
     comment: Optional[str] = Field(default=None, max_length=500)
+    selected_supplier_id: Optional[str] = Field(default=None, max_length=64)
+    override_reason: Optional[str] = Field(default=None, max_length=500)
+    expected_grand_total: Optional[float] = Field(default=None, gt=0)
 
 
 class ConsumeStockRequest(BaseModel):
@@ -452,10 +494,11 @@ def create_app(
     @app.get("/", include_in_schema=False)
     @app.get("/orders", include_in_schema=False)
     @app.get("/contracts", include_in_schema=False)
+    @app.get("/history", include_in_schema=False)
     @app.get("/eval", include_in_schema=False)
     @app.get("/users", include_in_schema=False)
     def serve_index():
-        """Tüm ön yüz sayfaları (/, /orders, /contracts, /eval) için SaaS kabuğunu sunar."""
+        """Tüm ön yüz sayfaları (/, /orders, /contracts, /history, /eval, /users) için SaaS kabuğunu sunar."""
         index_path = WEB_DIR / "index.html"
         if not index_path.exists():
             raise HTTPException(status_code=404, detail="Web arayüzü (index.html) bulunamadı.")
@@ -946,8 +989,26 @@ def create_app(
                     action="workflow_started",
                     resource_type="workflow",
                     resource_id=thread_id,
-                    reason=f"Ürün={payload.product_id}, durum={serialized['status']}",
+                    reason=(
+                        f"{(serialized.get('inventory_analysis') or {}).get('product_name') or payload.product_id} "
+                        "için satın alma talebi başlatıldı."
+                    ),
+                    details={
+                        "product_id": payload.product_id,
+                        "status": serialized["status"],
+                    },
                 )
+                if serialized["status"] == "failed":
+                    # Teklif alınamayan veya bütçe dışı kalan talepleri karar geçmişine ayrıca kaydet
+                    runtime.repo.append_audit_event(
+                        tenant_id=ctx.tenant_id,
+                        actor_user_id=session["user_id"],
+                        action="workflow_failed",
+                        resource_type="workflow",
+                        resource_id=thread_id,
+                        reason=serialized.get("failure_reason") or "Uygun tedarikçi teklifi bulunamadı.",
+                        details={"product_id": payload.product_id},
+                    )
                 runtime.sessions[thread_id] = serialized
                 return serialized
             except Exception as exc:
@@ -1019,11 +1080,41 @@ def create_app(
 
                 # Kurtarma Kontrolü: Sipariş DB'ye zaten yazılmış ama workflow_sessions
                 # kaydedilmeden önce süreç hata almışsa, talebi ASLA 'cancelled' yapma;
-                # mevcut siparişle 'completed' olarak tamamla ve denetim kaydı düş.
+                # gerçek tedarikçi, tutar, onaylayan ve override gerekçesiyle tamamla.
                 already_created_po = runtime.repo.get_purchase_order_by_thread(ctx.tenant_id, thread_id)
+                if already_created_po is not None and payload.decision == "rejected":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Bu talep için zaten bir sipariş oluşturulduğu için reddedilemez.",
+                    )
                 if already_created_po is not None and (
                     existing is None or existing.get("status") != "completed"
                 ):
+                    graph_values: dict = {}
+                    try:
+                        rec_graph = runtime.get_graph(use_live_llm=use_live)
+                        snap = rec_graph.get_state({"configurable": {"thread_id": thread_id}})
+                        graph_values = dict(snap.values or {})
+                    except Exception:
+                        graph_values = {}
+
+                    graph_rec = graph_values.get("recommendation")
+                    graph_rec_dict = (
+                        graph_rec.model_dump()
+                        if hasattr(graph_rec, "model_dump")
+                        else (dict(graph_rec) if isinstance(graph_rec, dict) else None)
+                    )
+                    graph_app = graph_values.get("approval")
+                    graph_app_dict = (
+                        graph_app.model_dump()
+                        if hasattr(graph_app, "model_dump")
+                        else (dict(graph_app) if isinstance(graph_app, dict) else None)
+                    )
+
+                    pending_ov = existing.get("pending_override") if existing is not None else None
+                    if isinstance(pending_ov, dict) and pending_ov.get("selected_supplier_id") != already_created_po.supplier_id:
+                        pending_ov = None
+
                     initiator_uid = (
                         already_created_po.initiated_by_user_id
                         or (
@@ -1032,13 +1123,88 @@ def create_app(
                             else None
                         )
                     )
-                    approver_uid = already_created_po.approved_by_user_id or session["user_id"]
+                    approver_uid = (
+                        already_created_po.approved_by_user_id
+                        or (graph_app_dict or {}).get("approver_user_id")
+                        or (pending_ov or {}).get("approver_user_id")
+                        or session["user_id"]
+                    )
+                    override_reason_text = (
+                        (graph_app_dict or {}).get("override_reason")
+                        or (pending_ov or {}).get("reason")
+                        or (graph_app_dict or {}).get("comment")
+                        or ""
+                    )
+
+                    orig_rec = None
+                    if existing is not None:
+                        if existing.get("original_recommendation"):
+                            orig_rec = dict(existing["original_recommendation"])
+                        elif (
+                            existing.get("recommendation")
+                            and existing["recommendation"].get("selected_supplier_id") != already_created_po.supplier_id
+                        ):
+                            orig_rec = dict(existing["recommendation"])
+
+                    # Gerçek tedarikçi adını graph state -> pending_override -> compared_suppliers -> quotes sırasıyla bul
+                    real_sup_name = already_created_po.supplier_id
+                    if graph_rec_dict and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id:
+                        real_sup_name = graph_rec_dict.get("selected_supplier_name") or real_sup_name
+                    elif pending_ov and pending_ov.get("selected_supplier_name"):
+                        real_sup_name = pending_ov["selected_supplier_name"]
+                    else:
+                        comp_hit = next(
+                            (
+                                c for c in ((orig_rec or (existing or {}).get("recommendation") or {}).get("compared_suppliers") or [])
+                                if c.get("supplier_id") == already_created_po.supplier_id
+                            ),
+                            None,
+                        )
+                        if comp_hit and comp_hit.get("supplier_name"):
+                            real_sup_name = comp_hit["supplier_name"]
+                        else:
+                            q_hit = next(
+                                (
+                                    q for q in runtime.repo.get_supplier_quotes(ctx.tenant_id, already_created_po.product_id)
+                                    if q.supplier_id == already_created_po.supplier_id
+                                ),
+                                None,
+                            )
+                            if q_hit is not None:
+                                real_sup_name = q_hit.supplier_name
+
+                    if (
+                        graph_rec_dict
+                        and graph_rec_dict.get("selected_supplier_id") == already_created_po.supplier_id
+                        and abs(
+                            float((graph_rec_dict.get("cost_breakdown") or {}).get("grand_total") or 0.0)
+                            - already_created_po.grand_total
+                        ) <= 0.01
+                    ):
+                        recovered_rec = graph_rec_dict
+                    elif orig_rec is not None or (existing and existing.get("recommendation")):
+                        base_rec = dict(orig_rec or existing["recommendation"])
+                        base_cost = dict(base_rec.get("cost_breakdown") or {})
+                        base_cost["grand_total"] = already_created_po.grand_total
+                        base_cost["currency"] = already_created_po.currency
+                        base_rec.update(
+                            {
+                                "selected_supplier_id": already_created_po.supplier_id,
+                                "selected_supplier_name": real_sup_name,
+                                "cost_breakdown": base_cost,
+                            }
+                        )
+                        recovered_rec = base_rec
+                    else:
+                        recovered_rec = None
+
                     recovered = dict(existing) if existing is not None else {
                         "thread_id": thread_id,
                         "tenant_id": ctx.tenant_id,
                         "product_id": already_created_po.product_id,
                         "mode": "offline",
                     }
+                    recovered.pop("pending_override", None)
                     recovered.update(
                         {
                             "status": "completed",
@@ -1050,6 +1216,23 @@ def create_app(
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                         }
                     )
+                    if recovered_rec is not None:
+                        recovered["recommendation"] = recovered_rec
+                    if orig_rec is not None:
+                        recovered["original_recommendation"] = orig_rec
+                    if graph_app_dict is not None:
+                        recovered["approval"] = graph_app_dict
+                    elif pending_ov is not None:
+                        recovered["approval"] = ApprovalDecision(
+                            status="approved",
+                            approver_name=pending_ov.get("approver_name") or "Yetkili",
+                            approver_user_id=approver_uid,
+                            comment=override_reason_text or None,
+                            override_reason=override_reason_text or None,
+                            approved_supplier_id=already_created_po.supplier_id,
+                            approved_grand_total=already_created_po.grand_total,
+                        ).model_dump()
+
                     runtime.repo.save_workflow_session(
                         thread_id=thread_id,
                         tenant_id=ctx.tenant_id,
@@ -1061,6 +1244,31 @@ def create_app(
                         approved_by_user_id=approver_uid,
                         payload=recovered,
                     )
+                    # Override kurtarmasında kaybolan supplier_changed denetim olayını tekrar yazmadan geri getir
+                    if orig_rec is not None and orig_rec.get("selected_supplier_id") != already_created_po.supplier_id:
+                        existing_events = runtime.repo.list_audit_events(ctx.tenant_id, limit=200)
+                        has_change_ev = any(
+                            ev.get("action") == "supplier_changed" and ev.get("resource_id") == thread_id
+                            for ev in existing_events
+                        )
+                        if not has_change_ev:
+                            runtime.repo.append_audit_event(
+                                tenant_id=ctx.tenant_id,
+                                actor_user_id=approver_uid,
+                                action="supplier_changed",
+                                resource_type="workflow",
+                                resource_id=thread_id,
+                                reason=override_reason_text,
+                                details={
+                                    "product_id": already_created_po.product_id,
+                                    "original_supplier_id": orig_rec.get("selected_supplier_id"),
+                                    "original_supplier_name": orig_rec.get("selected_supplier_name"),
+                                    "original_grand_total": float((orig_rec.get("cost_breakdown") or {}).get("grand_total") or 0.0),
+                                    "selected_supplier_id": already_created_po.supplier_id,
+                                    "selected_supplier_name": real_sup_name,
+                                    "new_grand_total": already_created_po.grand_total,
+                                },
+                            )
                     runtime.repo.append_audit_event(
                         tenant_id=ctx.tenant_id,
                         actor_user_id=approver_uid,
@@ -1068,7 +1276,13 @@ def create_app(
                         resource_type="workflow",
                         resource_id=thread_id,
                         reason="Sipariş veritabanında mevcut olduğu için oturum tamamlandı olarak kurtarıldı.",
-                        details={"order_id": already_created_po.order_id},
+                        details={
+                            "product_id": already_created_po.product_id,
+                            "order_id": already_created_po.order_id,
+                            "supplier_name": real_sup_name,
+                            "grand_total": already_created_po.grand_total,
+                            "currency": already_created_po.currency,
+                        },
                     )
                     runtime.sessions[thread_id] = recovered
                     return recovered
@@ -1085,76 +1299,137 @@ def create_app(
 
                 graph = runtime.get_graph(use_live_llm=use_live)
 
-                # Bayat onay (Stale approval) kontrolü: Onay anında fiyat, geçerlilik, teslim süresi,
-                # para birimi, MOQ, sözleşme indirimi ve ihtiyaç miktarı yeniden doğrulanır.
+                def _cancel_stale_workflow(reason_text: str) -> None:
+                    """Güncelliğini yitiren talebi hem DB'de hem graf thread'inde kapatıp 409 döndürür."""
+                    prod_id_local = existing["product_id"]
+                    existing.pop("pending_override", None)
+                    existing["status"] = "cancelled"
+                    existing["errors"] = list(existing.get("errors") or []) + [
+                        f"Bayat onay engellendi: {reason_text}"
+                    ]
+                    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    runtime.repo.save_workflow_session(
+                        thread_id=thread_id,
+                        tenant_id=ctx.tenant_id,
+                        product_id=prod_id_local,
+                        status="cancelled",
+                        current_step="cancelled",
+                        mode=existing.get("mode", "offline"),
+                        initiated_by_user_id=existing.get("initiated_by_user_id") or existing.get("initiated_by_username"),
+                        approved_by_user_id=None,
+                        payload=existing,
+                    )
+                    runtime.repo.append_audit_event(
+                        tenant_id=ctx.tenant_id,
+                        actor_user_id=session["user_id"],
+                        action="workflow_stale_cancelled",
+                        resource_type="workflow",
+                        resource_id=thread_id,
+                        reason=reason_text,
+                        details={"product_id": prod_id_local},
+                    )
+                    runtime.sessions[thread_id] = existing
+                    graph_config_local = {"configurable": {"thread_id": thread_id}}
+                    graph.update_state(
+                        graph_config_local,
+                        {
+                            "status": "cancelled",
+                            "current_step": "cancelled",
+                            "approval": ApprovalDecision(
+                                status="rejected",
+                                approver_name="Sistem",
+                                comment=f"Güncelliğini yitirdiği için kapatıldı: {reason_text}",
+                            ),
+                        },
+                        as_node="reject_order",
+                    )
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Onay bekleyen talep güncelliğini yitirdi; sipariş oluşturulmadı ve "
+                            f"eski talep kapatıldı. Lütfen yeni bir karşılaştırma başlatın. ({reason_text})"
+                        ),
+                    )
+
+                # Bayat onay (Stale approval) ve alternatif tedarikçi seçimi (override) kontrolü:
+                # Onay anında fiyat, geçerlilik, teslim süresi, para birimi, MOQ, sözleşme indirimi,
+                # bütçe, ihtiyaç miktarı ve ekranda gösterilen toplam tutar (expected_grand_total) doğrulanır.
+                override_info: Optional[dict] = None
+                original_recommendation_snapshot: Optional[dict] = None
+                approved_rec_obj: Optional[PurchaseRecommendation] = None
+                approved_sup_id_for_check: Optional[str] = None
+                approved_total_for_check: Optional[float] = None
+                override_reason_for_resume: Optional[str] = None
+                pending_override_saved = False
                 if payload.decision == "approved" and existing is not None and existing.get("recommendation"):
                     rec_data = existing["recommendation"]
                     prod_id = existing["product_id"]
-                    sel_sup_id = rec_data["selected_supplier_id"]
-                    quoted_unit_price = float(rec_data["cost_breakdown"]["unit_price"])
-                    quoted_currency = str(rec_data["cost_breakdown"]["currency"]).strip().upper()
-                    quoted_discount = float(rec_data["cost_breakdown"]["discount_rate"])
-                    quoted_lead_time = int(rec_data["expected_delivery_days"])
+                    orig_sup_id = rec_data["selected_supplier_id"]
+                    target_sup_id = (payload.selected_supplier_id or orig_sup_id).strip()
+                    is_override = target_sup_id != orig_sup_id
                     rec_qty = int(rec_data["quantity"])
-
-                    # Önceki MOQ değerini compared_suppliers listesinden oku
-                    prev_comp = next(
-                        (
-                            c for c in (rec_data.get("compared_suppliers") or [])
-                            if c.get("supplier_id") == sel_sup_id
-                        ),
-                        None,
-                    )
-                    quoted_moq = int(prev_comp["moq"]) if prev_comp and prev_comp.get("moq") is not None else None
-
-                    product_now = runtime.repo.get_product(ctx.tenant_id, prod_id)
-                    stale_reasons: list[str] = []
-                    if product_now is None:
-                        stale_reasons.append(f"Ürün ('{prod_id}') artık envanterde bulunmuyor.")
-                    else:
-                        open_qty_now = runtime.repo.get_open_order_quantity(ctx.tenant_id, prod_id)
-                        required_qty_now = max(0, product_now.target_stock - (product_now.current_stock + open_qty_now))
-                        # İhtiyaç onaylanan miktardan BÜYÜK veya EŞİTSE onaya izin ver (ör. 1 adet tüketim).
-                        # Yalnızca ihtiyaç onaylanan miktarın ALTINA düştüyse iptal et.
-                        if required_qty_now < rec_qty:
-                            stale_reasons.append(
-                                f"Gerekli sipariş miktarı onaylanan miktarın altına düşmüş "
-                                f"(onaylanan: {rec_qty} adet, güncel ihtiyaç: {required_qty_now} adet; "
-                                f"stok={product_now.current_stock}, açık sipariş={open_qty_now})."
-                            )
-
                     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     quotes_now = runtime.repo.get_supplier_quotes(ctx.tenant_id, prod_id)
-                    quote_now = next((q for q in quotes_now if q.supplier_id == sel_sup_id), None)
-                    if quote_now is None:
-                        stale_reasons.append(f"Seçilen tedarikçinin ('{sel_sup_id}') teklifi artık mevcut değil.")
-                    else:
-                        if quote_now.valid_until < today_str:
-                            stale_reasons.append(
-                                f"Seçilen tedarikçinin teklif süresi dolmuş ({quote_now.valid_until})."
-                            )
-                        if abs(float(quote_now.unit_price) - quoted_unit_price) > 1e-6:
-                            stale_reasons.append(
-                                f"Birim fiyat değişmiş (eski: {quoted_unit_price}, güncel: {quote_now.unit_price})."
-                            )
-                        if int(quote_now.lead_time_days) != quoted_lead_time:
-                            stale_reasons.append(
-                                f"Teslim süresi değişmiş (eski: {quoted_lead_time} gün, güncel: {quote_now.lead_time_days} gün)."
-                            )
-                        if str(quote_now.currency).strip().upper() != quoted_currency:
-                            stale_reasons.append(
-                                f"Para birimi değişmiş (eski: {quoted_currency}, güncel: {quote_now.currency})."
-                            )
-                        if quoted_moq is not None and int(quote_now.moq) != quoted_moq:
-                            stale_reasons.append(
-                                f"Minimum sipariş adedi (MOQ) değişmiş (eski: {quoted_moq}, güncel: {quote_now.moq})."
-                            )
-                        elif rec_qty < int(quote_now.moq):
-                            stale_reasons.append(
-                                f"Sipariş miktarı ({rec_qty}) güncel MOQ ({quote_now.moq}) altında kaldı."
+                    product_now = runtime.repo.get_product(ctx.tenant_id, prod_id)
+
+                    if is_override:
+                        # Alternatif tedarikçi seçildiğinde gerekçe sunucuda zorunludur
+                        override_reason_clean = (payload.override_reason or "").strip()
+                        if not override_reason_clean:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Farklı bir tedarikçi seçtiğinizde gerekçe yazmanız zorunludur.",
                             )
 
-                        # Sözleşme indirimini deterministik olarak yeniden hesapla ve doğrula
+                        # Yalnızca ön elemeden geçmiş ve bütçe-içi adaylar ('selected' / 'alternative') seçilebilir
+                        prev_target_comp = next(
+                            (
+                                c for c in (rec_data.get("compared_suppliers") or [])
+                                if c.get("supplier_id") == target_sup_id
+                            ),
+                            None,
+                        )
+                        if prev_target_comp is None or prev_target_comp.get("status") not in ("selected", "alternative"):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Seçilen tedarikçi bu ürün için uygun adaylar arasında yer almıyor; "
+                                    "sipariş oluşturulmadı."
+                                ),
+                            )
+
+                        # İhtiyaç azaldıysa talebi kapat (Phase 1.3 & 1.4 kuralı override için de geçerli)
+                        stale_need_reasons: list[str] = []
+                        if product_now is None:
+                            stale_need_reasons.append(f"Ürün ('{prod_id}') artık envanterde bulunmuyor.")
+                        else:
+                            open_qty_now = runtime.repo.get_open_order_quantity(ctx.tenant_id, prod_id)
+                            required_qty_now = max(0, product_now.target_stock - (product_now.current_stock + open_qty_now))
+                            if required_qty_now < rec_qty:
+                                stale_need_reasons.append(
+                                    f"Gerekli sipariş miktarı onaylanan miktarın altına düşmüş "
+                                    f"(onaylanan: {rec_qty} adet, güncel ihtiyaç: {required_qty_now} adet)."
+                                )
+                        if stale_need_reasons:
+                            _cancel_stale_workflow(" ".join(stale_need_reasons))
+
+                        target_quote = next((q for q in quotes_now if q.supplier_id == target_sup_id), None)
+                        if target_quote is None:
+                            _cancel_stale_workflow("Seçilen tedarikçinin güncel teklifi bulunamadı.")
+                        if target_quote.valid_until < today_str:
+                            _cancel_stale_workflow(
+                                f"Seçilen tedarikçinin teklif süresi dolmuş ({target_quote.valid_until})."
+                            )
+                        if str(target_quote.currency).strip().upper() != "TRY":
+                            _cancel_stale_workflow(
+                                "Seçilen tedarikçinin teklifi TL dışında bir para biriminde."
+                            )
+                        if rec_qty < int(target_quote.moq):
+                            _cancel_stale_workflow(
+                                f"Sipariş adedi ({rec_qty}) seçilen tedarikçinin en az alım şartının ({target_quote.moq}) altında kalıyor."
+                            )
+
+                        # Sözleşme indirimini ve KDV dahil maliyeti Python'da deterministik yeniden hesapla
                         inv_snapshot = existing.get("inventory_analysis")
                         inv_obj = (
                             InventoryAnalysis(**inv_snapshot)
@@ -1165,88 +1440,300 @@ def create_app(
                             state={
                                 "tenant_id": ctx.tenant_id,
                                 "product_id": prod_id,
-                                "supplier_quotes": [quote_now],
+                                "supplier_quotes": [target_quote],
                                 "inventory_analysis": inv_obj,
                             },
                             store=runtime.store,
                             llm=None,
                             repo=runtime.repo,
                         )
-                        fresh_discount, _, _ = _match_supplier_contract_benefits(
-                            supplier_id=sel_sup_id,
+                        fresh_discount, fresh_citations, _ = _match_supplier_contract_benefits(
+                            supplier_id=target_sup_id,
                             clauses=recheck_contract.get("contract_clauses") or [],
                             product_id=prod_id,
                         )
-                        if abs(fresh_discount - quoted_discount) > 1e-6:
-                            stale_reasons.append(
-                                f"Sözleşme indirim oranı değişmiş (eski: %{quoted_discount}, güncel: %{fresh_discount})."
+                        proc_tools = {t.name: t for t in create_procurement_tools()}
+                        calc_dict = proc_tools["calculate_order_cost"].invoke(
+                            {
+                                "unit_price": target_quote.unit_price,
+                                "quantity": rec_qty,
+                                "discount_rate": fresh_discount,
+                                "tax_rate": 20.0,
+                                "currency": target_quote.currency,
+                            }
+                        )
+                        new_breakdown = CostBreakdown(**calc_dict)
+
+                        # Bütçe sınırı kontrolü — teklif bütçeyi aştıysa eski talebi kapat ki yeniden başlatılabilsin
+                        if product_now is not None and product_now.unit_budget_limit is not None:
+                            max_total_budget = round(product_now.unit_budget_limit * rec_qty * 1.20, 2)
+                            budget_res = proc_tools["check_budget_compliance"].invoke(
+                                {"grand_total": new_breakdown.grand_total, "max_budget": max_total_budget}
+                            )
+                            if not bool(budget_res["within_budget"]):
+                                _cancel_stale_workflow(
+                                    "Seçilen tedarikçinin güncel tutarı belirlenen bütçe sınırını aşıyor."
+                                )
+
+                        # Teklif verileri karşılaştırma anına göre değiştiyse eski talebi kapat ve yeni karşılaştırmaya izin ver
+                        if (
+                            abs(float(target_quote.unit_price) - float(prev_target_comp["unit_price"])) > 1e-6
+                            or int(target_quote.lead_time_days) != int(prev_target_comp["lead_time_days"])
+                            or abs(fresh_discount - float(prev_target_comp.get("discount_rate") or 0.0)) > 1e-6
+                        ):
+                            _cancel_stale_workflow(
+                                "Seçilen tedarikçinin teklif veya sözleşme bilgileri değişti."
                             )
 
-                    if stale_reasons:
-                        reason_text = " ".join(stale_reasons)
-                        existing["status"] = "cancelled"
-                        existing["errors"] = list(existing.get("errors") or []) + [
-                            f"Bayat onay engellendi: {reason_text}"
-                        ]
-                        existing["updated_at"] = datetime.now(timezone.utc).isoformat()
-                        runtime.repo.save_workflow_session(
+                        # Teklif güncel ama ekranda gösterilen tutar uyuşmuyorsa sipariş oluşturma; talep açık kalsın
+                        if (
+                            payload.expected_grand_total is not None
+                            and abs(new_breakdown.grand_total - payload.expected_grand_total) > 0.01
+                        ):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Ekrandaki toplam tutar güncel tutarla uyuşmuyor; "
+                                    "sipariş oluşturulmadı. Lütfen sayfayı yenileyip tekrar kontrol edin."
+                                ),
+                            )
+
+                        # Güncellenmiş öneri nesnesini oluştur; graf checkpoint'ine update_state YAPMADAN
+                        # Command(resume=...) içinde atomik olarak gönder!
+                        original_recommendation_snapshot = dict(rec_data)
+                        updated_compared = []
+                        for item in (rec_data.get("compared_suppliers") or []):
+                            row = dict(item)
+                            if row.get("supplier_id") == target_sup_id:
+                                row["status"] = "selected"
+                                row["grand_total"] = new_breakdown.grand_total
+                                row["discount_rate"] = new_breakdown.discount_rate
+                                row["reason"] = "Onay yetkilisi tarafından alternatif olarak seçildi."
+                            elif row.get("supplier_id") == orig_sup_id:
+                                row["status"] = "alternative"
+                                row["reason"] = "İlk önerilen tedarikçi (yetkili başka tedarikçi seçti)."
+                            updated_compared.append(row)
+
+                        updated_rec_dict = dict(rec_data)
+                        updated_rec_dict.update(
+                            {
+                                "selected_supplier_id": target_quote.supplier_id,
+                                "selected_supplier_name": target_quote.supplier_name,
+                                "cost_breakdown": new_breakdown.model_dump(),
+                                "expected_delivery_days": int(target_quote.lead_time_days),
+                                "applied_contract_citations": fresh_citations,
+                                "justification": (
+                                    f"Onay yetkilisi tarafından {target_quote.supplier_name} seçildi. "
+                                    f"Gerekçe: {override_reason_clean}"
+                                ),
+                                "compared_suppliers": updated_compared,
+                            }
+                        )
+                        approved_rec_obj = PurchaseRecommendation(**updated_rec_dict)
+                        approved_sup_id_for_check = approved_rec_obj.selected_supplier_id
+                        approved_total_for_check = approved_rec_obj.cost_breakdown.grand_total
+                        override_reason_for_resume = override_reason_clean
+                        override_info = {
+                            "product_id": prod_id,
+                            "original_supplier_id": orig_sup_id,
+                            "original_supplier_name": rec_data.get("selected_supplier_name"),
+                            "original_grand_total": float(rec_data["cost_breakdown"]["grand_total"]),
+                            "selected_supplier_id": target_quote.supplier_id,
+                            "selected_supplier_name": target_quote.supplier_name,
+                            "new_grand_total": new_breakdown.grand_total,
+                            "reason": override_reason_clean,
+                        }
+                        # Çökme kurtarması için pending_override bilgisini yalnızca oturum hâlâ awaiting_approval ise kaydet
+                        pending_ov_data = {
+                            **override_info,
+                            "approver_user_id": session["user_id"],
+                            "approver_name": ctx.user_name,
+                        }
+                        if not runtime.repo.set_pending_override_if_awaiting(
+                            tenant_id=ctx.tenant_id,
+                            thread_id=thread_id,
+                            pending_override=pending_ov_data,
+                        ):
+                            raise HTTPException(
+                                status_code=409,
+                                detail="Bu talep artık onay beklemiyor; sipariş oluşturulmadı.",
+                            )
+                        pending_override_saved = True
+                    else:
+                        sel_sup_id = orig_sup_id
+                        quoted_unit_price = float(rec_data["cost_breakdown"]["unit_price"])
+                        quoted_currency = str(rec_data["cost_breakdown"]["currency"]).strip().upper()
+                        quoted_discount = float(rec_data["cost_breakdown"]["discount_rate"])
+                        quoted_lead_time = int(rec_data["expected_delivery_days"])
+
+                        prev_comp = next(
+                            (
+                                c for c in (rec_data.get("compared_suppliers") or [])
+                                if c.get("supplier_id") == sel_sup_id
+                            ),
+                            None,
+                        )
+                        quoted_moq = int(prev_comp["moq"]) if prev_comp and prev_comp.get("moq") is not None else None
+
+                        stale_reasons: list[str] = []
+                        if product_now is None:
+                            stale_reasons.append(f"Ürün ('{prod_id}') artık envanterde bulunmuyor.")
+                        else:
+                            open_qty_now = runtime.repo.get_open_order_quantity(ctx.tenant_id, prod_id)
+                            required_qty_now = max(0, product_now.target_stock - (product_now.current_stock + open_qty_now))
+                            if required_qty_now < rec_qty:
+                                stale_reasons.append(
+                                    f"Gerekli sipariş miktarı onaylanan miktarın altına düşmüş "
+                                    f"(onaylanan: {rec_qty} adet, güncel ihtiyaç: {required_qty_now} adet; "
+                                    f"stok={product_now.current_stock}, açık sipariş={open_qty_now})."
+                                )
+
+                        quote_now = next((q for q in quotes_now if q.supplier_id == sel_sup_id), None)
+                        if quote_now is None:
+                            stale_reasons.append(f"Seçilen tedarikçinin ('{sel_sup_id}') teklifi artık mevcut değil.")
+                        else:
+                            if quote_now.valid_until < today_str:
+                                stale_reasons.append(
+                                    f"Seçilen tedarikçinin teklif süresi dolmuş ({quote_now.valid_until})."
+                                )
+                            if abs(float(quote_now.unit_price) - quoted_unit_price) > 1e-6:
+                                stale_reasons.append(
+                                    f"Birim fiyat değişmiş (eski: {quoted_unit_price}, güncel: {quote_now.unit_price})."
+                                )
+                            if int(quote_now.lead_time_days) != quoted_lead_time:
+                                stale_reasons.append(
+                                    f"Teslim süresi değişmiş (eski: {quoted_lead_time} gün, güncel: {quote_now.lead_time_days} gün)."
+                                )
+                            if str(quote_now.currency).strip().upper() != quoted_currency:
+                                stale_reasons.append(
+                                    f"Para birimi değişmiş (eski: {quoted_currency}, güncel: {quote_now.currency})."
+                                )
+                            if quoted_moq is not None and int(quote_now.moq) != quoted_moq:
+                                stale_reasons.append(
+                                    f"Minimum sipariş adedi (MOQ) değişmiş (eski: {quoted_moq}, güncel: {quote_now.moq})."
+                                )
+                            elif rec_qty < int(quote_now.moq):
+                                stale_reasons.append(
+                                    f"Sipariş miktarı ({rec_qty}) güncel MOQ ({quote_now.moq}) altında kaldı."
+                                )
+
+                            inv_snapshot = existing.get("inventory_analysis")
+                            inv_obj = (
+                                InventoryAnalysis(**inv_snapshot)
+                                if isinstance(inv_snapshot, dict)
+                                else None
+                            )
+                            recheck_contract = run_contract_agent(
+                                state={
+                                    "tenant_id": ctx.tenant_id,
+                                    "product_id": prod_id,
+                                    "supplier_quotes": [quote_now],
+                                    "inventory_analysis": inv_obj,
+                                },
+                                store=runtime.store,
+                                llm=None,
+                                repo=runtime.repo,
+                            )
+                            fresh_discount, _, _ = _match_supplier_contract_benefits(
+                                supplier_id=sel_sup_id,
+                                clauses=recheck_contract.get("contract_clauses") or [],
+                                product_id=prod_id,
+                            )
+                            if abs(fresh_discount - quoted_discount) > 1e-6:
+                                stale_reasons.append(
+                                    f"Sözleşme indirim oranı değişmiş (eski: %{quoted_discount}, güncel: %{fresh_discount})."
+                                )
+
+                        if stale_reasons:
+                            _cancel_stale_workflow(" ".join(stale_reasons))
+
+                        current_grand_total = float(rec_data["cost_breakdown"]["grand_total"])
+                        if (
+                            payload.expected_grand_total is not None
+                            and abs(current_grand_total - payload.expected_grand_total) > 0.01
+                        ):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Ekrandaki toplam tutar güncel tutarla uyuşmuyor; "
+                                    "sipariş oluşturulmadı. Lütfen sayfayı yenileyip tekrar kontrol edin."
+                                ),
+                            )
+                        # Override olmayan onayda da graf recommendation değerini ekrandakiyle birebir eşitle
+                        approved_rec_obj = PurchaseRecommendation(**rec_data)
+                        approved_sup_id_for_check = approved_rec_obj.selected_supplier_id
+                        approved_total_for_check = approved_rec_obj.cost_breakdown.grand_total
+
+                # Reddetme kararında önce DB transaction'ı kazanmalıdır (PO yok + hâlâ awaiting_approval).
+                # Kaybederse 409 döner; graf güncellenmez ve hiçbir denetim olayı yazılmaz.
+                if payload.decision == "rejected":
+                    rejected_payload = runtime.repo.reject_workflow_session(
+                        tenant_id=ctx.tenant_id,
+                        thread_id=thread_id,
+                        approved_by_user_id=session["user_id"],
+                        approver_name=ctx.user_name,
+                        comment=(payload.comment or "").strip(),
+                    )
+                    try:
+                        final_state = resume_procurement_approval(
+                            graph=graph,
                             thread_id=thread_id,
                             tenant_id=ctx.tenant_id,
-                            product_id=existing["product_id"],
-                            status="cancelled",
-                            current_step="cancelled",
-                            mode=existing.get("mode", "offline"),
-                            initiated_by_user_id=existing.get("initiated_by_user_id") or existing.get("initiated_by_username"),
-                            approved_by_user_id=None,
-                            payload=existing,
+                            decision="rejected",
+                            approver_name=ctx.user_name,
+                            comment=payload.comment,
+                            context=ctx,
+                            approver_user_id=session["user_id"],
+                            allow_logistics_retry=True,
                         )
+                    except ValueError:
                         runtime.repo.append_audit_event(
                             tenant_id=ctx.tenant_id,
                             actor_user_id=session["user_id"],
-                            action="workflow_stale_cancelled",
+                            action="workflow_rejected",
                             resource_type="workflow",
                             resource_id=thread_id,
-                            reason=reason_text,
-                        )
-                        runtime.sessions[thread_id] = existing
-                        # Graf thread'ini de kapat ki fiyat eski haline dönse bile tekrar onaylanamasın
-                        graph_config = {"configurable": {"thread_id": thread_id}}
-                        graph.update_state(
-                            graph_config,
-                            {
-                                "status": "cancelled",
-                                "current_step": "cancelled",
-                                "approval": ApprovalDecision(
-                                    status="rejected",
-                                    approver_name="Sistem",
-                                    comment=f"Bayat onay nedeniyle kapatıldı: {reason_text}",
-                                ),
+                            reason=payload.comment or "",
+                            details={
+                                "product_id": rejected_payload.get("product_id"),
+                                "order_id": None,
                             },
-                            as_node="reject_order",
                         )
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                f"Onay bekleyen teklif güncelliğini yitirdi; sipariş oluşturulmadı ve "
-                                f"eski talep kapatıldı. Lütfen yeni bir karşılaştırma başlatın. ({reason_text})"
-                            ),
+                        runtime.sessions[thread_id] = rejected_payload
+                        return rejected_payload
+                else:
+                    # Önceki kesintiye uğramış override'dan pending_override kalmışsa güvenli şekilde temizle
+                    if not pending_override_saved and existing is not None and "pending_override" in existing:
+                        runtime.repo.clear_pending_override_if_awaiting(ctx.tenant_id, thread_id)
+
+                    try:
+                        final_state = resume_procurement_approval(
+                            graph=graph,
+                            thread_id=thread_id,
+                            tenant_id=ctx.tenant_id,
+                            decision=payload.decision,
+                            approver_name=ctx.user_name,
+                            comment=payload.comment,
+                            context=ctx,
+                            approver_user_id=session["user_id"],
+                            approved_recommendation=approved_rec_obj,
+                            approved_supplier_id=approved_sup_id_for_check,
+                            approved_grand_total=approved_total_for_check,
+                            override_reason=override_reason_for_resume,
+                            allow_logistics_retry=True,
                         )
-                final_state = resume_procurement_approval(
-                    graph=graph,
-                    thread_id=thread_id,
-                    tenant_id=ctx.tenant_id,
-                    decision=payload.decision,
-                    approver_name=ctx.user_name,
-                    comment=payload.comment,
-                    context=ctx,
-                    approver_user_id=session["user_id"],
-                )
+                    except Exception:
+                        # Yalnızca oturum hâlâ awaiting_approval ve PO yoksa pending_override temizle
+                        if pending_override_saved and existing is not None:
+                            if runtime.repo.get_purchase_order_by_thread(ctx.tenant_id, thread_id) is None:
+                                runtime.repo.clear_pending_override_if_awaiting(ctx.tenant_id, thread_id)
+                        raise
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(
                     status_code=409,
-                    detail="Bu ürün için zaten onay bekleyen bir sipariş talebi var. Önce onu onaylayın veya reddedin.",
+                    detail=str(exc) or "Bu talep üzerinde işlem yapılamadı.",
                 ) from exc
 
             mode = existing.get("mode", "offline") if existing else "offline"
@@ -1264,6 +1751,8 @@ def create_app(
             serialized["initiated_by_user_id"] = initiator_uid
             serialized["initiated_by_username"] = initiator_uid
             serialized["approved_by_user_id"] = session["user_id"]
+            if original_recommendation_snapshot is not None:
+                serialized["original_recommendation"] = original_recommendation_snapshot
             serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
             runtime.repo.save_workflow_session(
                 thread_id=thread_id,
@@ -1276,6 +1765,26 @@ def create_app(
                 approved_by_user_id=session["user_id"],
                 payload=serialized,
             )
+            if override_info is not None:
+                runtime.repo.append_audit_event(
+                    tenant_id=ctx.tenant_id,
+                    actor_user_id=session["user_id"],
+                    action="supplier_changed",
+                    resource_type="workflow",
+                    resource_id=thread_id,
+                    reason=override_info["reason"],
+                    details={
+                        "product_id": override_info["product_id"],
+                        "original_supplier_id": override_info["original_supplier_id"],
+                        "original_supplier_name": override_info["original_supplier_name"],
+                        "original_grand_total": override_info["original_grand_total"],
+                        "selected_supplier_id": override_info["selected_supplier_id"],
+                        "selected_supplier_name": override_info["selected_supplier_name"],
+                        "new_grand_total": override_info["new_grand_total"],
+                    },
+                )
+            final_rec = serialized.get("recommendation") or {}
+            final_cost = final_rec.get("cost_breakdown") or {}
             runtime.repo.append_audit_event(
                 tenant_id=ctx.tenant_id,
                 actor_user_id=session["user_id"],
@@ -1284,11 +1793,110 @@ def create_app(
                 resource_id=thread_id,
                 reason=payload.comment or "",
                 details={
+                    "product_id": serialized["product_id"],
                     "order_id": (serialized.get("logistics_order") or {}).get("order_id"),
+                    "supplier_name": final_rec.get("selected_supplier_name"),
+                    "grand_total": final_cost.get("grand_total"),
+                    "currency": final_cost.get("currency", "TRY"),
                 },
             )
             runtime.sessions[thread_id] = serialized
             return serialized
+
+    @app.get("/api/tenants/{tenant_id}/history")
+    def get_tenant_history(
+        tenant_id: str,
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict:
+        """
+        Şirkete ait karar geçmişini (audit_events) sade Türkçe etiketlerle döndürür.
+        Yalnızca 'approver' ve 'admin' rolleri kendi şirketinin geçmişini görebilir.
+        """
+        runtime.get_tenant_or_404(tenant_id)
+        try:
+            ctx = runtime.resolve_context(authorization, requested_tenant_id=tenant_id)
+            authorize_tenant_action(
+                context=ctx,
+                action="view",
+                resource_tenant_id=tenant_id,
+                resource_label="karar geçmişi",
+            )
+            if ctx.role not in ("approver", "admin"):
+                raise PermissionError(
+                    f"Rol yetki ihlali (RBAC): '{ctx.user_name}' (rol='{ctx.role}') "
+                    "karar geçmişini görüntüleme yetkisine sahip değil!"
+                )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        action_labels = {
+            "workflow_started": "Talep oluşturuldu",
+            "workflow_approved": "Onaylandı",
+            "workflow_rejected": "Reddedildi",
+            "supplier_changed": "Tedarikçi değiştirildi",
+            "order_received": "Teslim alındı",
+            "workflow_stale_cancelled": "Güncelliğini yitirdiği için kapatıldı",
+            "workflow_failed": "Teklif alınamadı",
+            "workflow_recovered_completed": "Sipariş kurtarıldı",
+            "user_created": "Kullanıcı eklendi",
+            "user_updated": "Kullanıcı güncellendi",
+            "user_password_reset": "Şifre sıfırlandı",
+            "password_changed": "Şifre değiştirildi",
+        }
+        admin_only_actions = {"user_created", "user_updated", "user_password_reset", "password_changed"}
+
+        users_map = {
+            u["user_id"]: u["display_name"]
+            for u in runtime.repo.list_users(tenant_id, include_demo=True)
+        }
+        product_name_map = {
+            p.product_id: p.name
+            for p in runtime.repo.list_products(tenant_id)
+        }
+        session_product_map = {
+            s["thread_id"]: s["product_id"]
+            for s in runtime.repo.list_workflow_sessions(tenant_id)
+        }
+        order_product_map = {
+            o.order_id: o.product_id
+            for o in runtime.repo.list_purchase_orders(tenant_id)
+        }
+
+        raw_events = runtime.repo.list_audit_events(tenant_id, limit=200)
+        events = []
+        for ev in raw_events:
+            action = ev["action"]
+            if action in admin_only_actions and ctx.role != "admin":
+                continue
+            actor_uid = ev.get("actor_user_id")
+            actor_name = users_map.get(actor_uid, "Sistem" if not actor_uid else "Bilinmeyen Kullanıcı")
+            details = dict(ev.get("details") or {})
+            res_id = ev.get("resource_id") or ""
+            prod_id = details.get("product_id") or session_product_map.get(res_id) or order_product_map.get(res_id)
+            prod_name = product_name_map.get(prod_id, "—") if prod_id else "—"
+
+            # Kullanıcıya gösterilen yanıtta çıplak usr_ / thread_id değerleri yer almaz
+            clean_details = {
+                k: v for k, v in details.items()
+                if k not in ("actor_user_id", "user_id", "initiated_by_user_id", "approved_by_user_id", "thread_id")
+            }
+            if prod_name != "—":
+                clean_details["product_name"] = prod_name
+
+            events.append(
+                {
+                    "id": ev["id"],
+                    "action": action,
+                    "action_label": action_labels.get(action, action),
+                    "actor_name": actor_name,
+                    "resource_type": ev["resource_type"],
+                    "product_name": prod_name,
+                    "reason": str(ev.get("reason") or ""),
+                    "details": clean_details,
+                    "created_at": ev["created_at"],
+                }
+            )
+        return {"tenant_id": tenant_id, "events": events}
 
     @app.get("/api/traces/{thread_id}")
     def get_trace_endpoint(
@@ -1562,8 +2170,8 @@ def create_app(
         esc_product_id = html.escape(order.product_id)
         esc_product_name = html.escape(product_name)
         esc_currency = html.escape(order.currency)
-        esc_delivery = html.escape(order.estimated_delivery_date)
-        esc_created = html.escape(order.created_at[:10])
+        esc_delivery = html.escape(_format_date_tr(order.estimated_delivery_date))
+        esc_created = html.escape(_format_istanbul_datetime_tr(order.created_at))
         esc_status = html.escape(order.status.upper())
 
         html_doc = f"""<!DOCTYPE html>

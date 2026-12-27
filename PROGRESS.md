@@ -11,7 +11,7 @@
 - **1.4 Sözleşme ürün kapsamı:** Eski/test `.md` sözleşmelerinde `product_scope` yoksa geriye dönük uyumluluk için `"all"` varsayılır; mevcut `data/contracts/*.md` dosyalarına açık `product_scope` eklenir.
 - **1.6 Para birimi kıyaslaması:** Referans baz para birimi varsayılan `"TRY"`; farklı para birimindeki teklifler kıyaslamadan çıkarılır ve `compared_suppliers` içinde görünür gerekçeyle listelenir.
 
-## Phase 1 — Yanlış Sipariş Bugları (TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)
+## Phase 1 — Yanlış Sipariş Bugları (ONAYLANDI & COMMIT EDİLDİ — `0d30c45`)
 - [x] **1.1** Sabitlenmiş `"2027-01-01"` tarihleri göreli yapıldı + `python -m src.db.seed --refresh-quotes` CLI eklendi
 - [x] **1.2** Çift sipariş engeli (`awaiting_approval` varken yeni workflow `409` + DB transaction içi açık sipariş kontrolü)
 - [x] **1.3** Bayat onay engeli (onay anında fiyat, `valid_until`, stok ve miktar kontrolü; değiştiyse `409` + eski oturum kapatılır)
@@ -36,7 +36,7 @@
 - [x] **2.1–2.3, 2.5 + Gap 1–6:** E-posta girişi, `tenants`/`users`/`auth_sessions` tabloları, CLI, `/users` ve zorunlu şifre değiştirme UI, demo/gerçek izolasyonu, `impersonate` kısıtı, `LAST_ADMIN` ayrımı, tarayıcı doğrulaması.
 - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **96 passed in 77.76s (0:01:17)**.
 
-### Part B: 2.4, 2.6, 2.7 (TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)
+### Part B: 2.4, 2.6, 2.7 (ONAYLANDI & COMMIT EDİLDİ — `e6bcf11`)
 - **Yedek:** `data/procurement.db.backup_phase2b_20261227` yedeği alındı.
 - [x] **2.4 Kalıcılık & SqliteSaver:** `MemorySaver` yerine `SqliteSaver` (`<db_stem>_checkpoints.db`). `workflow_sessions` tablosu ve `(tenant_id, product_id)` üzerinde `WHERE status IN ('starting', 'awaiting_approval')` **DB partial unique index** eklendi; çökme sonrası kalan `starting` kayıtları startup'ta ve rezervasyon öncesinde otomatik `failed` yapılır. `audit_events` tablosu eklendi.
 - [x] **Restart & Sipariş Aktörleri (`user_id`):** `purchase_orders` tablosuna `initiated_by_user_id` ve `approved_by_user_id` sütunları eklendi (`LogisticsOrder` + `logistics_agent` + `logistics_tools`). Mal kabul SoD kontrolü artık bellek içi `sessions` yerine doğrudan DB'deki `initiated_by_user_id` alanını okuyor. Restart testinde bekleyen onay, çift sipariş, bayat onay, iptal edilmiş talep ve mal kabul SoD doğrulandı.
@@ -52,7 +52,7 @@
 
 ## Açık Fazlar
 ### Phase 3 — Sade Yönetici Arayüzü
-- [x] **Parça 3A** *(TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)*:
+- [x] **Parça 3A** *(ONAYLANDI & COMMIT EDİLDİ — `bf60de7`)*:
   - En üstte **"Onayınızı bekleyen siparişler"** kartı (6 gerçek bilgi: *Ne alınıyor, Neden alınıyor, Kimden alınıyor, Toplam tutar `23.587,20 TL`, Tasarruf `2.184,00 TL`, Reddedilirse ne olur*; eksik değer `"Bilinmiyor"`).
   - Trade-off karşılaştırması (*Ucuz Seçenek* / *Hızlı Seçenek*).
   - `1440x900` ekranda kaydırma yapmadan görünür **Onayla / Reddet** butonları (ölçülen `bottom: 491.45px <= 900px`).
@@ -68,7 +68,34 @@
     - [x] **Gap 4:** `#pendingApprovalsPanel` altına `18px` boşluk eklendi.
     - Kopya DB (`ui_verify_p3a_gaps.db`) ve `http://127.0.0.1:8093` üzerinde gerçek tarayıcıda **7/7 PASS** doğrulandı; geçici sunucu kapatıldı.
   - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **112 passed in 56.62s** (109 önceki + 3 yeni Parça 3A gap testi).
-- [ ] **Parça 3B** — Tedarikçi değiştirme (zorunlu yazılı gerekçe) + `audit_events` Karar Geçmişi ekranı
+- [x] **Parça 3B** *(TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)*:
+  - [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py): `ApprovalDecisionRequest` modeline `selected_supplier_id`, `override_reason`, `expected_grand_total` eklendi.
+  - Alternatif tedarikçi seçiminde gerekçe sunucuda zorunlu (`400`); yalnızca uygun adaylar (`selected`/`alternative`) seçilebiliyor; teklif geçerliliği, para birimi (`TRY`), MOQ, sözleşme indirimi, bütçe, ihtiyaç miktarı ve ekrandaki toplam tutar (`expected_grand_total`, uyuşmazlıkta `409` — sipariş oluşturulmaz, talep açık kalır) yeniden doğrulanıyor.
+  - Seçilen tedarikçi LangGraph state (`graph.update_state`), `purchase_orders` ve `audit_events` (`supplier_changed`) kayıtlarına işleniyor; ilk öneri `original_recommendation` ve karar geçmişinde korunuyor.
+  - `start_workflow_endpoint` içinde başarısız talepler için `workflow_failed` denetim kaydı ekleniyor.
+  - `GET /api/tenants/{tenant_id}/history`: yalnızca `approver` ve `admin` kendi şirketinin karar geçmişini görebiliyor (`operator`/`viewer`/başka şirket `403`); sade Türkçe işlem etiketleri dönüyor, çıplak `usr_...` / `thread_id` sızmıyor; kullanıcı yönetimi kayıtları yalnızca `admin`'e açık.
+  - [index.html](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/index.html), [styles.css](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/styles.css), [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) (`styles.css?v=4`, `app.js?v=8`): Bekleyen onay kartına alternatif tedarikçi seçici eklendi; tedarikçi değişince fiyat, teslim süresi, tasarruf, trade-off vurgusu ve `#confirmDecisionModal` onay penceresi anlık güncelleniyor; farklı tedarikçi seçildiğinde gerekçe zorunlu.
+  - `/history` (**Karar Geçmişi**) sayfası eklendi; menü öğesi ve rota yalnızca `approver`/`admin` için açık; filtreleme, ilk öneri → seçilen tedarikçi gösterimi ve tüm kullanıcı metinlerinde `escapeHtml` XSS koruması aktif.
+  - Test dosyası: [test_phase3b_supplier_override_and_history.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase3b_supplier_override_and_history.py) (önce 3/3 fail, uygulama sonrası 3/3 pass).
+  - **Gerçek tarayıcı doğrulaması (`http://127.0.0.1:8094`, `1440x900`, `DEMO_MODE=false`, kopya DB `ui_verify_phase3b.db`):** Operatör teklifsiz ürün kırmızı hata + `/history` yönlendirme, onay yetkilisi alternatif tedarikçi seçimi (`Anadolu Çip Tedarik A.Ş. 23.846,40 TL / 5 gün` → `Hızlı Elektronik Ltd. 29.808,00 TL / 2 gün`), boş gerekçe engeli, `<img src=x onerror=alert(1)>` XSS testi (0 alert, 0 `<img>`), `/history` kayıtları ve filtreleme, izleyici kısıtı; geçici sunucu kapatıldı.
+  - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` arka arkaya 2 çalıştırma:
+    - Çalıştırma 1: **138 passed in 221.70s (0:03:41)**
+    - Çalıştırma 2: **138 passed in 223.95s (0:03:43)**
+  - **Son İnceleme Düzeltmeleri (3. checkpoint durumu + 2 süreçli yarış):**
+    - [workflow.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/graph/workflow.py): `resume_procurement_approval` artık `snapshot.next` değer listesine (`"logistics"` vb.) bağlı kalmıyor; `allow_logistics_retry=True` (oturum `awaiting_approval` ve DB'de PO yok) ve `logistics_order is None` iken `snapshot.next == ()` + `current_step == "human_approved"` dahil her checkpoint durumunun üzerine yeni kararı `as_node="human_approval"` ile yazarak uyguluyor.
+    - [repository.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/repository.py): Tek `BEGIN IMMEDIATE` transaction'ıyla `create_purchase_order` siparişi yalnızca `workflow_sessions.status == 'awaiting_approval'` iken yazıyor; `reject_workflow_session` yalnızca PO yokken ve `status == 'awaiting_approval'` iken reddediyor; `set_pending_override_if_awaiting` ve `clear_pending_override_if_awaiting` reddedilmiş/iptal edilmiş oturumları asla `awaiting_approval` durumuna döndürmüyor.
+    - [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py): Reddetme isteğinde PO varsa hemen `409` döner (geçmiş yazılmaz); aksi halde önce `reject_workflow_session` kazanır, kaybeden süreç `409` alır ve hiçbir denetim kaydı yazmaz. Çökme sonrası kalıcı kilit oluşturacak hiçbir ek kilit eklenmedi.
+    - Test dosyası: [test_phase3b_crash_recovery.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase3b_crash_recovery.py) — 3 checkpoint durumu (`human_approval`, `logistics`, `next==() + human_approved`) × 3 karar (`approve`, `override`, `reject`), 10 tekrarlı gerçek `os._exit(99)` testi ve 2 süreçli `approve vs reject` yarış testleri (`reject_wins`, `approve_wins`). Düzeltme öncesi 5/5 fail, düzeltme sonrası 18/18 pass.
+  - **Regresyon Düzeltmesi (`after_approval_before_po` 409 kilidi):**
+    - [workflow.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/graph/workflow.py): `resume_procurement_approval` içine `allow_logistics_retry: bool = False` eklendi. `human_approval` adımı checkpoint edilip `create_purchase_order` yazılmadan süreç ölürse (`snapshot.next == ('logistics',)` ve DB'de PO yoksa), yeni karar (`approved` veya `rejected`) `as_node="human_approval"` ile üzerine yazılarak uygulanır: onay yeni tedarikçi/tutar/onaylayanla tek sipariş oluşturur; red sipariş açmadan talebi kapatır ve yeni talep başlatılabilir.
+    - [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py): DB'de PO olmadığı doğrulandıktan sonra `allow_logistics_retry=True` ile çağrılıyor; kesilen önceki override'dan kalan `pending_override` normal onay veya red sırasında temizleniyor.
+    - Test dosyası: [test_phase3b_crash_recovery.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase3b_crash_recovery.py) — ayrı alt süreçlerde `os._exit(99)` ile 4 kesinti noktası (`before_resume`, `after_approval_before_po` ×3, `after_po_written`, `before_session_saved`). Düzeltme öncesi 3/3 `409` fail, düzeltme sonrası 6/6 pass.
+  - **Bağımsız İnceleme Düzeltmeleri (Part 3B Gap 1–5):**
+    - [x] **Gap 1 (Kritik — yanlış tedarikçi riski):** `graph.update_state` öncesi kirlenme kaldırıldı; hem override hem normal onayda onaylanan `PurchaseRecommendation`, `approved_supplier_id` ve `approved_grand_total` doğrudan `Command(resume=...)` içine konup [workflow.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/graph/workflow.py) (`human_approval_node`) içinde atomik uygulanıyor. [logistics_agent.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/agents/logistics_agent.py) sipariş yazmadan hemen önce tedarikçi ve toplam tutarı doğruluyor; fark varsa `logistics_blocked` ile sipariş oluşturmuyor.
+    - [x] **Gap 2 (Override sonrası çökme kurtarması):** [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) `resume_procurement_approval` öncesi `pending_override` bilgisini `awaiting_approval` kaydında tutuyor (PO açılmadan hata olursa temizliyor). Kurtarma bloğu LangGraph checkpoint + DB PO + `pending_override` üzerinden gerçek tedarikçiyi, toplam tutarı, gerçek onaylayanı (`approved_by_user_id`), gerekçeyi ve tekrar yazmadan `supplier_changed` denetim olayını geri getiriyor.
+    - [x] **Gap 3 (Saat dilimi):** DB'de UTC korundu; [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) (`formatDateTimeTR` / `formatDateTR`, `app.js?v=9`) ve [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) (`_format_istanbul_datetime_tr` / `_format_date_tr`, PO belgesi dahil) tüm tarihleri `Europe/Istanbul` saatinde **`DD.MM.YYYY HH:MM`** biçiminde gösteriyor (`27.12.2026 17:00`, `28.12.2026 01:30`).
+    - [x] **Gap 4 (Değişen alternatif teklif):** [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) içinde `_cancel_stale_workflow` yardımcı fonksiyonu ile alternatif tedarikçinin teklifi kayıp, süresi dolmuş, TL dışı, MOQ altı, bütçe dışı veya fiyat/teslim/indirim değişmiş olduğunda eski talep `cancelled` olarak kapatılıp `409` dönüyor; kullanıcı hemen yeni karşılaştırma başlatabiliyor. *(Yalnızca ekrandaki `expected_grand_total` uyuşmadığında ve DB güncel olduğunda talep açık kalır.)*
+    - [x] **Gap 5 (`.gitignore`):** `data/*.db-shm` ve `data/*.db-wal` eklendi.
 - [ ] **Parça 3C** — Telefon uyumluluğu (`375px`) + 4 rolle son tarayıcı doğrulaması
 - [ ] Phase 4 — Gerçekçi demo verisi (AdventureWorks)
 - [ ] Phase 5 — Dürüst AI değerlendirmesi

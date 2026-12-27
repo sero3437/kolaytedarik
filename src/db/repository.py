@@ -899,6 +899,192 @@ class SQLiteRepository(ProcurementRepository):
         )
         return payload
 
+    def set_pending_override_if_awaiting(
+        self,
+        tenant_id: str,
+        thread_id: str,
+        pending_override: dict,
+    ) -> bool:
+        """Oturum hâlâ 'awaiting_approval' ise pending_override bilgisini atomik olarak yazar."""
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT status, payload_json FROM workflow_sessions WHERE tenant_id = ? AND thread_id = ?",
+                        (tid, thread_id),
+                    ).fetchone()
+                    if row is None or str(row["status"]) != "awaiting_approval":
+                        conn.rollback()
+                        return False
+                    try:
+                        payload = json.loads(row["payload_json"] or "{}")
+                    except (TypeError, ValueError):
+                        payload = {}
+                    payload["pending_override"] = pending_override
+                    payload["updated_at"] = now_iso
+                    cur = conn.execute(
+                        """
+                        UPDATE workflow_sessions
+                        SET payload_json = ?, updated_at = ?
+                        WHERE tenant_id = ? AND thread_id = ? AND status = 'awaiting_approval'
+                        """,
+                        (json.dumps(payload, ensure_ascii=False), now_iso, tid, thread_id),
+                    )
+                    conn.commit()
+                    return int(cur.rowcount) == 1
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
+
+    def clear_pending_override_if_awaiting(self, tenant_id: str, thread_id: str) -> None:
+        """Oturum yalnızca 'awaiting_approval' ise pending_override alanını güvenle siler."""
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT status, payload_json FROM workflow_sessions WHERE tenant_id = ? AND thread_id = ?",
+                        (tid, thread_id),
+                    ).fetchone()
+                    if row is None or str(row["status"]) != "awaiting_approval":
+                        conn.rollback()
+                        return
+                    try:
+                        payload = json.loads(row["payload_json"] or "{}")
+                    except (TypeError, ValueError):
+                        payload = {}
+                    if "pending_override" not in payload:
+                        conn.rollback()
+                        return
+                    payload.pop("pending_override", None)
+                    payload["updated_at"] = now_iso
+                    conn.execute(
+                        """
+                        UPDATE workflow_sessions
+                        SET payload_json = ?, updated_at = ?
+                        WHERE tenant_id = ? AND thread_id = ? AND status = 'awaiting_approval'
+                        """,
+                        (json.dumps(payload, ensure_ascii=False), now_iso, tid, thread_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
+
+    def reject_workflow_session(
+        self,
+        tenant_id: str,
+        thread_id: str,
+        approved_by_user_id: Optional[str],
+        approver_name: str,
+        comment: str,
+    ) -> dict:
+        """
+        Tek BEGIN IMMEDIATE transaction'ında sipariş olmadığını ve oturumun hâlâ
+        'awaiting_approval' olduğunu doğrulayıp talebi 'rejected' durumuna alır.
+        Aksi halde ValueError fırlatır; hiçbir değişiklik yapılmaz.
+        """
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    po_row = conn.execute(
+                        "SELECT order_id FROM purchase_orders WHERE tenant_id = ? AND thread_id = ?",
+                        (tid, thread_id),
+                    ).fetchone()
+                    if po_row is not None:
+                        raise ValueError(
+                            "Bu talep için zaten bir sipariş oluşturulduğu için reddedilemez."
+                        )
+
+                    row = conn.execute(
+                        "SELECT * FROM workflow_sessions WHERE tenant_id = ? AND thread_id = ?",
+                        (tid, thread_id),
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError(f"'{thread_id}' talebi bulunamadı.")
+                    if str(row["status"]) != "awaiting_approval":
+                        raise ValueError(
+                            f"'{thread_id}' talebi onay beklemiyor (mevcut durum: '{row['status']}')."
+                        )
+
+                    try:
+                        payload = json.loads(row["payload_json"] or "{}")
+                    except (TypeError, ValueError):
+                        payload = {}
+                    payload.pop("pending_override", None)
+                    payload.update(
+                        {
+                            "thread_id": str(row["thread_id"]),
+                            "tenant_id": str(row["tenant_id"]),
+                            "product_id": str(row["product_id"]),
+                            "status": "rejected",
+                            "current_step": "rejected",
+                            "mode": str(row["mode"]),
+                            "initiated_by_user_id": row["initiated_by_user_id"],
+                            "initiated_by_username": row["initiated_by_user_id"],
+                            "approved_by_user_id": approved_by_user_id,
+                            "logistics_order": None,
+                            "approval": {
+                                "status": "rejected",
+                                "approver_name": approver_name,
+                                "approver_user_id": approved_by_user_id,
+                                "comment": comment,
+                                "override_reason": None,
+                                "approved_supplier_id": None,
+                                "approved_grand_total": None,
+                                "decided_at": now_iso,
+                            },
+                            "updated_at": now_iso,
+                        }
+                    )
+                    cur = conn.execute(
+                        """
+                        UPDATE workflow_sessions
+                        SET status = 'rejected',
+                            current_step = 'rejected',
+                            approved_by_user_id = ?,
+                            payload_json = ?,
+                            updated_at = ?
+                        WHERE tenant_id = ? AND thread_id = ? AND status = 'awaiting_approval'
+                        """,
+                        (
+                            approved_by_user_id,
+                            json.dumps(payload, ensure_ascii=False),
+                            now_iso,
+                            tid,
+                            thread_id,
+                        ),
+                    )
+                    if int(cur.rowcount) != 1:
+                        raise ValueError(
+                            f"'{thread_id}' talebi onay beklemiyor; reddedilemedi."
+                        )
+                    conn.commit()
+                    return payload
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
+
     def get_workflow_session(self, thread_id: str) -> Optional[dict]:
         """thread_id'ye göre kalıcı iş akışı oturumunu döndürür."""
         with self._lock:
@@ -1191,10 +1377,24 @@ class SQLiteRepository(ProcurementRepository):
         with self._lock:
             conn = self._connect()
             try:
-                # Manuel write-transaction (BEGIN IMMEDIATE): Eşzamanlı iki bağlantı aynı anda
-                # SELECT yapıp çift sipariş yazamasın diye yazma kilidini kontrolün EN BAŞINDA alıyoruz.
+                # Manuel write-transaction (BEGIN IMMEDIATE): Eşzamanlı iki bağlantı/süreç aynı anda
+                # SELECT yapıp çift sipariş yazamasın veya reddedilmiş talebe sipariş açamasın.
                 conn.execute("BEGIN IMMEDIATE")
                 try:
+                    if thread_id is not None:
+                        ws_row = conn.execute(
+                            """
+                            SELECT status FROM workflow_sessions
+                            WHERE tenant_id = ? AND thread_id = ?
+                            """,
+                            (tid, thread_id),
+                        ).fetchone()
+                        if ws_row is not None and str(ws_row["status"]) != "awaiting_approval":
+                            raise ValueError(
+                                f"'{thread_id}' talebi onay beklemiyor "
+                                f"(mevcut durum: '{ws_row['status']}'); sipariş oluşturulmadı."
+                            )
+
                     prod_row = conn.execute(
                         """
                         SELECT current_stock, target_stock

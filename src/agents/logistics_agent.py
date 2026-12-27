@@ -88,6 +88,38 @@ def run_logistics_agent(
             "audit_log": [error_msg],
         }
 
+    # 4. GÜVENLİK KONTROLÜ: Sipariş yazılmadan hemen önce tedarikçi ve toplam tutar
+    # onaylanan değerlerle birebir karşılaştırılır; fark varsa ASLA sipariş oluşturulmaz.
+    expected_sup_id = getattr(approval, "approved_supplier_id", None)
+    expected_total = getattr(approval, "approved_grand_total", None)
+    if expected_sup_id is not None and recommendation.selected_supplier_id != expected_sup_id:
+        error_msg = (
+            f"Onay güvenliği engeli: Onaylanan tedarikçi ({expected_sup_id}) ile "
+            f"sipariş verisi ({recommendation.selected_supplier_id}) uyuşmuyor; sipariş oluşturulmadı."
+        )
+        return {
+            "logistics_order": None,
+            "status": "failed",
+            "current_step": "logistics_blocked",
+            "errors": [error_msg],
+            "audit_log": [error_msg],
+        }
+    if (
+        expected_total is not None
+        and abs(float(recommendation.cost_breakdown.grand_total) - float(expected_total)) > 0.01
+    ):
+        error_msg = (
+            f"Onay güvenliği engeli: Onaylanan toplam tutar ({expected_total}) ile "
+            f"sipariş tutarı ({recommendation.cost_breakdown.grand_total}) uyuşmuyor; sipariş oluşturulmadı."
+        )
+        return {
+            "logistics_order": None,
+            "status": "failed",
+            "current_step": "logistics_blocked",
+            "errors": [error_msg],
+            "audit_log": [error_msg],
+        }
+
     # Güvenli Tool Factory: tenant_id kapalı kapsamda (closure) sabitlenir; dışarıdan değiştirilemez.
     tools = {t.name: t for t in create_logistics_tools(repo=repo, tenant_id=tenant_id)}
     create_order_tool = tools["create_purchase_order_tool"]
