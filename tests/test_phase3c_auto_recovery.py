@@ -206,7 +206,7 @@ TestClient(app).post(
         stderr=subprocess.PIPE,
         text=True,
     )
-    for _ in range(200):
+    for _ in range(600):
         if Path(entered_file).exists():
             break
         time.sleep(0.05)

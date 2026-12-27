@@ -195,7 +195,7 @@ def seed_database_if_empty(repo: SQLiteRepository) -> bool:
 def refresh_demo_quote_dates(repo: SQLiteRepository, days_valid: int = 45) -> int:
     """
     Mevcut siparişlere ve ürün stoklarına HİÇ dokunmadan yalnızca demo şirketlere
-    (tenant_alpha, tenant_beta) ait supplier_quotes.valid_until tarihlerini yeniler.
+    (tenant_alpha, tenant_beta, tenant_anadolu) ait supplier_quotes.valid_until tarihlerini yeniler.
     """
     if days_valid < 1:
         raise ValueError("days_valid en az 1 olmalıdır.")
@@ -207,7 +207,7 @@ def refresh_demo_quote_dates(repo: SQLiteRepository, days_valid: int = 45) -> in
                 """
                 UPDATE supplier_quotes
                 SET valid_until = ?
-                WHERE tenant_id IN ('tenant_alpha', 'tenant_beta')
+                WHERE tenant_id IN ('tenant_alpha', 'tenant_beta', 'tenant_anadolu')
                 """,
                 (new_valid_until,),
             )

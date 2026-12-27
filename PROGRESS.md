@@ -112,7 +112,10 @@
   - **Yeni test dosyası:** [test_phase3c_auto_recovery.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase3c_auto_recovery.py) (5/5 pass).
   - **Gerçek tarayıcı doğrulaması (`http://127.0.0.1:8095`, `DEMO_MODE=false`):** `375x812`, `375x480` ve `1440x900` ekranlarda 4 rol + zorunlu şifre ekranı, açık/koyu tema, odak halkası, çıkış sonrası boşalan şifre/e-posta alanları, sade tek sütunlu giriş ve `375px` history kartları doğrulandı (`0` konsol/HTTP hatası); geçici sunucu kapatıldı.
   - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **143 passed in 258.80s (0:04:18)**.
-- [ ] Phase 4 — Gerçekçi demo verisi (AdventureWorks) — *plan hazır, onay bekleniyor*
+- [x] **Parça 4A** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase4a): AdventureWorks importer and data source document`)*:
+  - **Onay Koşulları:** `USD_TO_TRY_RATE = 51.5492` (`TCMB 25.12.2026` satış kuru) kullanıcı tarafından onaylandı. [seed.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/seed.py) `refresh_demo_quote_dates` içine `tenant_anadolu` eklendi (gerçek şirketlere dokunmaz). [import_adventureworks.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/import_adventureworks.py) sipariş/talep varken normal importu durdurur; `--reset-demo` yedek alıp yalnızca `tenant_anadolu` verilerini sıfırlar (kullanıcılar korunur).
+  - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **148 passed in 226.19s (0:03:46)** (`0` hata).
+- [ ] **Parça 4B** — 12 kurgusal Türkçe sözleşme (kademeli eşik, süresi dolmuş, ürün istisnası, indirimsiz), demo senaryosu ve `DEMO_MODE=true` tarayıcı kontrolü
 - [ ] Phase 5 — Dürüst AI değerlendirmesi
 
 ## Nasıl Devam Edilir?

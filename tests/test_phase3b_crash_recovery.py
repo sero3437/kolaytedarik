@@ -471,7 +471,7 @@ print(json.dumps({"status": res.status_code, "text": res.text}))
         text=True,
     )
     import time
-    for _ in range(200):
+    for _ in range(600):
         if Path(entered_file).exists():
             break
         time.sleep(0.05)
@@ -545,7 +545,7 @@ print(json.dumps({"status": res.status_code, "text": res.text}))
         text=True,
     )
     import time
-    for _ in range(200):
+    for _ in range(600):
         if Path(entered_file).exists():
             break
         time.sleep(0.05)

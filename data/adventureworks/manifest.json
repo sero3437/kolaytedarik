@@ -1,0 +1,66 @@
+{
+  "repository": "https://github.com/microsoft/sql-server-samples",
+  "pinned_commit": "1346b94fab23bfa7edfdb32afae52282ddc3bfaa",
+  "commit_date": "2026-08-31T23:03:24Z",
+  "license": "MIT",
+  "downloaded_at_utc": "2026-12-27T19:04:28.092176+00:00",
+  "tcmb": {
+    "source": "https://www.tcmb.gov.tr/kurlar/today.xml",
+    "date": "25.12.2026",
+    "bulletin_no": "2026/244",
+    "usd_forex_buying": "51.4565",
+    "usd_forex_selling": "51.5492"
+  },
+  "files": [
+    {
+      "name": "Product.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/Product.csv",
+      "bytes": 88536,
+      "sha256": "df0379a7cba8b11b97ea5d104cf1313ef9f683137b6426f2fac6bb8c74c2a2ea",
+      "lines": 504
+    },
+    {
+      "name": "Vendor.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/Vendor.csv",
+      "bytes": 7161,
+      "sha256": "075c70b53fc860bf4a562b56df027b961ac4051f0fd0b75faaa106b5dae110e3",
+      "lines": 104
+    },
+    {
+      "name": "ProductVendor.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/ProductVendor.csv",
+      "bytes": 40182,
+      "sha256": "d66c695e30deeb206f3b329a922fea905b42078ef9cbf546c421b49789bcc6fe",
+      "lines": 460
+    },
+    {
+      "name": "ProductInventory.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/ProductInventory.csv",
+      "bytes": 81385,
+      "sha256": "0eb400b3a9f0abea533ca91746950ac18ec01788ace01fd1b5cfa729904c2e86",
+      "lines": 1069
+    },
+    {
+      "name": "PurchaseOrderHeader.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/PurchaseOrderHeader.csv",
+      "bytes": 516974,
+      "sha256": "fd3b6d356238c5adc938e427fd5c523ee9e405fba1343852dfba85a0a888113c",
+      "lines": 4012
+    },
+    {
+      "name": "PurchaseOrderDetail.csv",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/samples/databases/adventure-works/oltp-install-script/PurchaseOrderDetail.csv",
+      "bytes": 868775,
+      "sha256": "4e2e27e7a165bf1aa7e7675a7eebcb25c22a1c7bd0e2e3d7ce0f8ff53060c2d9",
+      "lines": 8845
+    },
+    {
+      "name": "LICENSE",
+      "url": "https://raw.githubusercontent.com/microsoft/sql-server-samples/1346b94fab23bfa7edfdb32afae52282ddc3bfaa/license.txt",
+      "bytes": 1142,
+      "sha256": "201f3705979e932c92cd3c6ddbddf4dc3c71dcc5a82089a1e4018227cfe1cf09",
+      "lines": 25
+    }
+  ],
+  "total_bytes": 1604155
+}
