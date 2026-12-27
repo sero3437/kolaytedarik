@@ -47,12 +47,14 @@ reliability_score = round(clamp(5.0 - 2.0 * (rejected_qty / received_qty) / 0.05
 | `daily_burn_rate` (`stock_movements`) | Son 14 gün; sağlıklı ürünlerde teslim süresine göre (`inv / (min_lead * 2.5)`), demo ürünlerinde `10-12 adet/gün`, `PA-187B` için `5 adet/gün` | Demo varsayımı |
 | `reorder_point` | Sağlıklı: `daily_burn * min_lead`; demo kritik: `daily_burn * (slow_lead + 1)` | Demo varsayımı |
 | `target_stock` | Her üründe `target_stock - current_stock >= moq` şartını sağlar (`MOQ = 100 / 20`) | Demo varsayımı |
-| `unit_budget_limit` | En yüksek aday TRY birim fiyatının `%112–%115`'i (hızlı seçenek bütçe içi kalır) | Demo varsayımı |
+| `unit_budget_limit` | Sağlıklı ve 6 demo trade-off ürününde en yüksek aday TRY birim fiyatının `%112–%115`'i (hızlı seçenek bütçe içi kalır); `PA-187B` (`AB-PRD-036`) için en düşük teklifin `%85`'i (dürüst bütçe aşımı engeli) | Demo varsayımı |
 | `supplier_name` | Kurgusal Türkçe firma adları (aşağıdaki eşleme tablosu) | Kurgusal |
 
 ## 5. Demo İçin Değiştirilen Ucuz-Yavaş / Pahalı-Hızlı Teklifler
 Aşağıdaki 6 kritik üründe hem ucuz-yavaş hem pahalı-hızlı seçenek 1. tur teslimat sınırında (`<= 10 gün`)
-karşılaştırılsın diye teslim süresi (ve fiyatı eşit olanlarda hızlı tedarikçi fiyatı) açıkça demo varsayımı olarak düzenlendi:
+karşılaştırılsın diye teslim süresi (ve fiyatı eşit olanlarda hızlı tedarikçi fiyatı) açıkça demo varsayımı olarak düzenlendi.
+Ayrıca 7. kritik ürün olan **`Kadro Boyası — Siyah` (`PA-187B` / `AB-PRD-036`)** için ham teslim süresi (16–17 gün) ve stok (47 adet) korunmuş, ancak `unit_budget_limit` değeri en düşük teklifin `%85`'ine çekilerek tüm tekliflerin bütçe dışı kaldığı dürüst engelleme senaryosu oluşturulmuştur (bkz. `DEMO_SENARYOSU.md`).
+Bu şirkete ait 12 kurgusal Türkçe sözleşme, mevcut testlerin kullandığı 11 temel maddeye dokunmadan `data/contracts/anadolu/` alt klasöründe tutulur.
 
 | Ürün | SKU | Tedarikçi | Orijinal USD | Demo USD | Demo TRY | Orijinal Gün | Demo Gün |
 |---|---|---|---:|---:|---:|---:|---:|

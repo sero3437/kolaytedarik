@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ProcureAI — Satın Alma Yönetimi</title>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
 </head>
 <body>
   <div class="app-shell">
@@ -235,17 +235,17 @@
           <section class="panel">
             <div class="panel-header">
               <div>
-                <h2>Resmi Satın Alma Siparişleri (Logistics Agent)</h2>
-                <p class="panel-desc">Yalnızca HITL onayından geçen ve şirket izolasyonu doğrulanan siparişler</p>
+                <h2 id="ordersPanelTitle">Resmi Satın Alma Siparişleri</h2>
+                <p id="ordersPanelDesc" class="panel-desc">Yalnızca yetkili onayından geçen ve şirketinize ait siparişler</p>
               </div>
-              <span class="badge badge-success">Onaylı Veritabanı Kayıtları</span>
+              <span class="badge badge-success">Onaylı Kayıtlar</span>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
                     <th>Sipariş No</th>
-                    <th>Ürün Kodu</th>
+                    <th>Ürün</th>
                     <th>Tedarikçi</th>
                     <th>Miktar</th>
                     <th>Genel Toplam</th>
@@ -268,27 +268,24 @@
           <section class="panel" style="margin-bottom: 20px;">
             <div class="panel-header">
               <div>
-                <h2>Hibrit RAG Sözleşme Arama Testi (ChromaDB + BM25 + RRF)</h2>
-                <p class="panel-desc">Süresi dolmuş 2024 sözleşmelerinin ve diğer şirket belgelerinin nasıl elendiğini canlı test edin</p>
+                <h2 id="contractsSearchTitle">Sözleşme Arama</h2>
+                <p id="contractsSearchDesc" class="panel-desc">Geçerli sözleşme maddelerinde arama yapın; süresi dolmuş ve diğer şirketlere ait belgeler gizlenir</p>
               </div>
-              <span class="badge badge-info">Pre-Filtering Aktif</span>
+              <span id="contractsFilterBadge" class="badge badge-info">Yalnızca Şirketiniz</span>
             </div>
 
             <div class="rag-search-bar">
-              <input id="ragQueryInput" type="text" placeholder="Sorgu yazın (ör. toplu alım indirimi veya 50 adet üzeri %25)..." value="toplu alım indirimi" />
+              <input id="ragQueryInput" type="text" placeholder="Sorgu yazın (ör. toplu alım indirimi veya ürün kodu)..." value="toplu alım indirimi" />
               <label class="toggle-pill">
                 <input id="ragActiveOnly" type="checkbox" checked />
                 <span>Sadece Aktif Sözleşmeler</span>
               </label>
-              <button id="ragSearchBtn" class="btn btn-primary" type="button">RAG ile Ara</button>
+              <button id="ragSearchBtn" class="btn btn-primary" type="button">Ara</button>
             </div>
 
             <div class="quick-queries">
-              <span class="muted">Hazır Jüri Testleri:</span>
-              <button class="chip-btn" type="button" data-q="toplu alım indirimi">Anlamsal: "toplu alım indirimi"</button>
-              <button class="chip-btn" type="button" data-q="MCU-32">Tam Kod (BM25): "MCU-32"</button>
-              <button class="chip-btn" type="button" data-q="50 adet üzeri %25 kampanya indirimi">2024 Tuzağı: "%25 kampanya"</button>
-              <button class="chip-btn" type="button" data-q="%35 özel indirim Medikal Sensör Kartı">Cross-Tenant Tuzağı: "Medikal %35"</button>
+              <span id="quickQueriesLabel" class="muted">Örnek Aramalar:</span>
+              <span id="quickQueriesButtons" style="display:contents;"></span>
             </div>
 
             <div id="ragResultsContainer" class="rag-results"></div>
@@ -298,7 +295,7 @@
             <div class="panel-header">
               <div>
                 <h2>Şirkete Ait Sözleşme Arşivi</h2>
-                <p class="panel-desc">Madde bazlı (Structure-Aware) indekslenmiş belgeler</p>
+                <p id="contractsArchiveDesc" class="panel-desc">Şirketinize ait sözleşme belgeleri ve maddeleri</p>
               </div>
               <span id="contractsCountBadge" class="badge badge-neutral">0 Sözleşme</span>
             </div>
@@ -620,6 +617,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

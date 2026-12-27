@@ -104,6 +104,13 @@ def _format_date_tr(value: Optional[str]) -> str:
     return raw
 
 
+def _format_money_tr(amount: float, currency: str = "TRY") -> str:
+    """Sayısal tutarı Türkçe para biçimine (ör. 219.779,04 TL) çevirir."""
+    formatted = f"{float(amount):,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+    unit = "TL" if str(currency or "TRY").upper() == "TRY" else str(currency).upper()
+    return f"{formatted} {unit}"
+
+
 # Proje içindeki src/web klasörünün kesin dosya yolu
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -244,6 +251,7 @@ class AppRuntime:
 
         resolved_db = db_path if db_path is not None else self.settings.database_path
         resolved_contracts = contracts_dir if contracts_dir is not None else self.settings.contracts_dir
+        self.contracts_dir = resolved_contracts
         # Testlerde ":memory:" kullanıldığında ChromaDB'yi de bellek içi (None) tutarız
         resolved_chroma = (
             chroma_persist_dir
@@ -258,10 +266,12 @@ class AppRuntime:
         # Demo kullanıcılar yalnızca DEMO_MODE=true iken oluşturulur
         if self.demo_mode:
             ensure_demo_users(self.repo)
+        contract_dirs = self.get_contract_dirs()
         self.store, _ = ingest_contracts(
-            contracts_dir=resolved_contracts,
+            contracts_dir=contract_dirs[0],
             persist_directory=resolved_chroma,
             embedding_provider=LocalDeterministicEmbeddingProvider(),
+            extra_contracts_dirs=contract_dirs[1:],
         )
         self.tracer = WorkflowTracer()
         # Kalıcı LangGraph checkpointer (SqliteSaver): bekleyen onaylar restart sonrası korunur
@@ -643,6 +653,15 @@ class AppRuntime:
             )
         return session
 
+    def get_contract_dirs(self) -> list[Path]:
+        """Ana sözleşme klasörünü ve tenant_anadolu yüklüyse alt klasörünü döndürür."""
+        base_dir = Path(self.contracts_dir)
+        dirs = [base_dir]
+        anadolu_dir = base_dir / "anadolu"
+        if anadolu_dir.is_dir() and self.repo.get_tenant("tenant_anadolu") is not None:
+            dirs.append(anadolu_dir)
+        return dirs
+
     def get_tenant_or_404(self, tenant_id: str) -> dict:
         """Şirket kaydını SQLite tenants tablosundan döndürür; yoksa 404 fırlatır."""
         tenant = self.repo.get_tenant(tenant_id)
@@ -755,12 +774,28 @@ def create_app(
                 detail="Demo modu kapalıyken demo hesap listesi erişime kapalıdır.",
             )
         demo_users = runtime.repo.list_demo_users()
+        tenant_order = {"tenant_anadolu": 0, "tenant_alpha": 1, "tenant_beta": 2}
+        role_order = {"admin": 0, "approver": 1, "operator": 2, "viewer": 3}
+        demo_users.sort(
+            key=lambda u: (
+                tenant_order.get(u["tenant_id"], 99),
+                u["tenant_id"],
+                role_order.get(u["role"], 99),
+            )
+        )
+        tenant_names: dict[str, str] = {}
+        for u in demo_users:
+            tid = u["tenant_id"]
+            if tid not in tenant_names:
+                tenant = runtime.repo.get_tenant(tid)
+                tenant_names[tid] = tenant["name"] if tenant else tid
         return {
             "accounts": [
                 {
                     "user_id": u["user_id"],
                     "email": u["email"],
                     "tenant_id": u["tenant_id"],
+                    "tenant_name": tenant_names.get(u["tenant_id"], u["tenant_id"]),
                     "user_name": u["display_name"],
                     "role": u["role"],
                 }
@@ -1121,11 +1156,19 @@ def create_app(
             }
             for p in products
         ]
-        orders = [o.model_dump() for o in runtime.repo.list_purchase_orders(tenant_id)]
+        product_name_map = {p.product_id: p.name for p in products}
+        supplier_name_map = runtime.repo.list_supplier_names(tenant_id)
+        orders = [
+            {
+                **o.model_dump(),
+                "product_name": product_name_map.get(o.product_id, o.product_id),
+                "supplier_name": supplier_name_map.get(o.supplier_id, o.supplier_id),
+            }
+            for o in runtime.repo.list_purchase_orders(tenant_id)
+        ]
         # Kalıcı SQLite workflow_sessions tablosundan oku (restart sonrası bekleyen onaylar korunur);
         # admin dışı rollerde teknik trace (spans, trace_summary) gizlenir.
         current_session = runtime.get_valid_session(authorization)
-        product_name_map = {p.product_id: p.name for p in products}
         tenant_sessions = []
         for s in all_sessions:
             enriched = dict(s)
@@ -2044,7 +2087,8 @@ def create_app(
         # Şirkete ait tüm sözleşme parçalarını belge bazında özetle (tenant izolasyonlu)
         all_chunks = [
             c
-            for c in load_all_contract_chunks(runtime.settings.contracts_dir)
+            for d in runtime.get_contract_dirs()
+            for c in load_all_contract_chunks(d)
             if c.tenant_id == tenant_id
         ]
         grouped: dict[str, dict] = {}
@@ -2129,7 +2173,8 @@ def create_app(
 
         chunks = [
             c
-            for c in load_all_contract_chunks(runtime.settings.contracts_dir)
+            for d in runtime.get_contract_dirs()
+            for c in load_all_contract_chunks(d)
             if c.tenant_id == tenant_id and c.contract_id == contract_id
         ]
         if not chunks:
@@ -2139,8 +2184,13 @@ def create_app(
             )
 
         source_file = chunks[0].source_file
-        raw_path = Path(runtime.settings.contracts_dir) / source_file
-        full_text = raw_path.read_text(encoding="utf-8") if raw_path.exists() else "\n\n".join(
+        raw_path: Optional[Path] = None
+        for d in runtime.get_contract_dirs():
+            candidate = (d / source_file).resolve()
+            if candidate.parent == d.resolve() and candidate.is_file():
+                raw_path = candidate
+                break
+        full_text = raw_path.read_text(encoding="utf-8") if raw_path is not None else "\n\n".join(
             c.text for c in chunks
         )
 
@@ -2241,18 +2291,24 @@ def create_app(
 
         product = runtime.repo.get_product(tenant_id=tenant_id, product_id=order.product_id)
         product_name = product.name if product is not None else order.product_id
+        supplier_names = runtime.repo.list_supplier_names(tenant_id)
+        supplier_name = supplier_names.get(order.supplier_id, order.supplier_id)
         tenant_name = tenant_info["name"]
 
         esc_order_id = html.escape(order.order_id)
         esc_tenant_name = html.escape(tenant_name)
         esc_tenant_id = html.escape(order.tenant_id)
         esc_supplier_id = html.escape(order.supplier_id)
+        esc_supplier_name = html.escape(supplier_name)
         esc_product_id = html.escape(order.product_id)
         esc_product_name = html.escape(product_name)
-        esc_currency = html.escape(order.currency)
+        esc_total_tr = html.escape(_format_money_tr(order.grand_total, order.currency))
         esc_delivery = html.escape(_format_date_tr(order.estimated_delivery_date))
         esc_created = html.escape(_format_istanbul_datetime_tr(order.created_at))
-        esc_status = html.escape(order.status.upper())
+        status_tr = {"created": "Sipariş Oluşturuldu", "delivered": "Teslim Alındı", "cancelled": "İptal Edildi"}.get(
+            order.status.lower(), order.status.upper()
+        )
+        esc_status = html.escape(status_tr)
 
         html_doc = f"""<!DOCTYPE html>
 <html lang="tr">
@@ -2294,13 +2350,14 @@ def create_app(
   </div>
   <div class="box-grid">
     <div class="box">
-      <h3>Alıcı Şirket (Tenant)</h3>
+      <h3>Alıcı Şirket</h3>
       <div><strong>{esc_tenant_name}</strong></div>
-      <div>Tenant ID: {esc_tenant_id}</div>
+      <div>Kod: {esc_tenant_id}</div>
     </div>
     <div class="box">
       <h3>Tedarikçi Firma</h3>
-      <div><strong>Tedarikçi Kodu: {esc_supplier_id}</strong></div>
+      <div><strong>{esc_supplier_name}</strong></div>
+      <div>Tedarikçi Kodu: {esc_supplier_id}</div>
       <div>Tahmini Teslimat: {esc_delivery}</div>
     </div>
   </div>
@@ -2318,13 +2375,13 @@ def create_app(
         <td>{esc_product_id}</td>
         <td>{esc_product_name}</td>
         <td>{order.quantity} adet</td>
-        <td><strong>{order.grand_total} {esc_currency}</strong></td>
+        <td><strong>{esc_total_tr}</strong></td>
       </tr>
     </tbody>
   </table>
-  <div class="total-box">GENEL TOPLAM: {order.grand_total} {esc_currency}</div>
+  <div class="total-box">GENEL TOPLAM: {esc_total_tr}</div>
   <p style="font-size:12px; color:#64748b;">
-    Bu belge ProcureAI Multi-Tenant SaaS platformu tarafından Human-in-the-Loop (HITL) yetkili onayı sonrası otomatik oluşturulmuştur.
+    Bu belge ProcureAI platformu tarafından yetkili onayı sonrası otomatik oluşturulmuştur.
   </p>
   <script src="/static/print.js"></script>
 </body>

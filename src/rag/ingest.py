@@ -20,13 +20,20 @@ def ingest_contracts(
     contracts_dir: str | Path = "data/contracts",
     persist_directory: Optional[str] = "data/chroma_db",
     embedding_provider: Optional[EmbeddingProvider] = None,
+    extra_contracts_dirs: Optional[list[str | Path]] = None,
 ) -> tuple[ChromaHybridContractStore, int]:
     """
     Sözleşmeleri yükler, parçalar ve vektör deposuna indeksler.
+    İsteğe bağlı extra_contracts_dirs ile ek şirket alt klasörlerini (ör. anadolu/)
+    temel 11 maddelik test setini bozmadan aynı depoya indeksler.
     Geriye (depo_nesnesi, indekslenen_parça_sayısı) ikilisini döndürür.
     """
     embedder = embedding_provider if embedding_provider is not None else get_embedding_provider()
     chunks = load_all_contract_chunks(contracts_dir=contracts_dir)
+    for extra_dir in extra_contracts_dirs or []:
+        extra_path = Path(extra_dir)
+        if extra_path.is_dir():
+            chunks.extend(load_all_contract_chunks(contracts_dir=extra_path))
     store = ChromaHybridContractStore(
         embedding_provider=embedder,
         persist_directory=persist_directory,
@@ -38,12 +45,21 @@ def ingest_contracts(
 
 
 if __name__ == "__main__":
+    from src.db.repository import SQLiteRepository
+
     settings = get_settings()
     embedder = get_embedding_provider(settings)
+    extra_dirs: list[Path] = []
+    anadolu_dir = Path(settings.contracts_dir) / "anadolu"
+    if anadolu_dir.is_dir():
+        repo = SQLiteRepository(db_path=settings.database_path)
+        if repo.get_tenant("tenant_anadolu") is not None:
+            extra_dirs.append(anadolu_dir)
     store, total_chunks = ingest_contracts(
         contracts_dir=settings.contracts_dir,
         persist_directory=settings.chroma_persist_dir,
         embedding_provider=embedder,
+        extra_contracts_dirs=extra_dirs,
     )
 
     print(f"Sözleşme indeksleme tamamlandı ({embedder.provider_name}): {total_chunks} madde parçası yüklendi.")

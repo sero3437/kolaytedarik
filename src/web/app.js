@@ -204,6 +204,14 @@ const els = {
   traceCounts: document.getElementById("traceCounts"),
   spansContainer: document.getElementById("spansContainer"),
   auditList: document.getElementById("auditList"),
+  ordersPanelTitle: document.getElementById("ordersPanelTitle"),
+  ordersPanelDesc: document.getElementById("ordersPanelDesc"),
+  contractsSearchTitle: document.getElementById("contractsSearchTitle"),
+  contractsSearchDesc: document.getElementById("contractsSearchDesc"),
+  contractsFilterBadge: document.getElementById("contractsFilterBadge"),
+  quickQueriesLabel: document.getElementById("quickQueriesLabel"),
+  quickQueriesButtons: document.getElementById("quickQueriesButtons"),
+  contractsArchiveDesc: document.getElementById("contractsArchiveDesc"),
   ragQueryInput: document.getElementById("ragQueryInput"),
   ragActiveOnly: document.getElementById("ragActiveOnly"),
   ragSearchBtn: document.getElementById("ragSearchBtn"),
@@ -335,6 +343,91 @@ function updateSidebarIdentity() {
   } else {
     els.lockedUserText.textContent = `${state.userName} • ${roleLabel}`;
   }
+  updatePlainLanguageCopy();
+  renderContractPresetButtons();
+}
+
+function updatePlainLanguageCopy() {
+  const isAdmin = state.role === "admin";
+  if (els.ordersPanelTitle) {
+    els.ordersPanelTitle.textContent = isAdmin
+      ? "Resmi Satın Alma Siparişleri (Logistics Agent)"
+      : "Resmi Satın Alma Siparişleri";
+  }
+  if (els.ordersPanelDesc) {
+    els.ordersPanelDesc.textContent = isAdmin
+      ? "Yalnızca HITL onayından geçen ve şirket izolasyonu doğrulanan siparişler"
+      : "Yalnızca yetkili onayından geçen ve şirketinize ait siparişler";
+  }
+  if (els.contractsSearchTitle) {
+    els.contractsSearchTitle.textContent = isAdmin
+      ? "Hibrit RAG Sözleşme Arama Testi (ChromaDB + BM25 + RRF)"
+      : "Sözleşme Arama";
+  }
+  if (els.contractsSearchDesc) {
+    els.contractsSearchDesc.textContent = isAdmin
+      ? "Süresi dolmuş 2024 sözleşmelerinin ve diğer şirket belgelerinin nasıl elendiğini canlı test edin"
+      : "Geçerli sözleşme maddelerinde arama yapın; süresi dolmuş ve diğer şirketlere ait belgeler gizlenir";
+  }
+  if (els.contractsFilterBadge) {
+    els.contractsFilterBadge.textContent = isAdmin ? "Pre-Filtering Aktif" : "Yalnızca Şirketiniz";
+  }
+  if (els.ragSearchBtn) {
+    els.ragSearchBtn.textContent = isAdmin ? "RAG ile Ara" : "Ara";
+  }
+  if (els.quickQueriesLabel) {
+    els.quickQueriesLabel.textContent = isAdmin ? "Hazır Jüri Testleri:" : "Örnek Aramalar:";
+  }
+  if (els.contractsArchiveDesc) {
+    els.contractsArchiveDesc.textContent = isAdmin
+      ? "Madde bazlı (Structure-Aware) indekslenmiş belgeler"
+      : "Şirketinize ait sözleşme belgeleri ve maddeleri";
+  }
+}
+
+function renderContractPresetButtons() {
+  if (!els.quickQueriesButtons) return;
+  const isAdmin = state.role === "admin";
+  let presets;
+  if (state.tenantId === "tenant_anadolu") {
+    presets = [
+      { q: "toplu alım iskonto", label: isAdmin ? 'Anlamsal: "toplu alım iskonto"' : "Toplu alım indirimi" },
+      { q: "AB-PRD-001", label: isAdmin ? 'Tam Kod (BM25): "AB-PRD-001"' : "Ürün: AB-PRD-001" },
+      { q: "50 adet üzeri %25 kampanya indirimi", label: '2024 Tuzağı: "%25 kampanya"' },
+      {
+        q: "%35 özel indirim Medikal Sensör Kartı",
+        label: isAdmin ? 'Cross-Tenant Tuzağı: "Medikal %35"' : 'Diğer Şirket: "Medikal %35"',
+      },
+    ];
+  } else if (state.tenantId === "tenant_beta") {
+    presets = [
+      { q: "özel indirim", label: "Özel indirim" },
+      { q: "Medikal Sensör Kartı", label: "Medikal Sensör Kartı" },
+      { q: "50 adet üzeri %25 kampanya indirimi", label: '2024 Tuzağı: "%25 kampanya"' },
+      { q: "MCU-32", label: isAdmin ? 'Cross-Tenant Tuzağı: "MCU-32"' : 'Diğer Şirket: "MCU-32"' },
+    ];
+  } else {
+    presets = [
+      { q: "toplu alım indirimi", label: isAdmin ? 'Anlamsal: "toplu alım indirimi"' : "Toplu alım indirimi" },
+      { q: "MCU-32", label: isAdmin ? 'Tam Kod (BM25): "MCU-32"' : "Ürün: MCU-32" },
+      { q: "50 adet üzeri %25 kampanya indirimi", label: '2024 Tuzağı: "%25 kampanya"' },
+      {
+        q: "%35 özel indirim Medikal Sensör Kartı",
+        label: isAdmin ? 'Cross-Tenant Tuzağı: "Medikal %35"' : 'Diğer Şirket: "Medikal %35"',
+      },
+    ];
+  }
+  els.quickQueriesButtons.innerHTML = presets
+    .map(
+      (p) => `<button class="chip-btn" type="button" data-q="${escapeHtml(p.q)}">${escapeHtml(p.label)}</button>`
+    )
+    .join("");
+  els.quickQueriesButtons.querySelectorAll(".chip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      els.ragQueryInput.value = btn.dataset.q;
+      loadContracts().catch((e) => showAlert(e.message, "error"));
+    });
+  });
 }
 
 async function apiRequest(url, options = {}) {
@@ -591,15 +684,33 @@ async function initHealthAndDemoMode() {
 
 async function loadDemoAccounts() {
   const data = await apiRequest("/api/auth/accounts");
+  // Demo şirket geçiş kutusunu veritabanındaki aktif demo şirketlerle dinamik doldur
+  if (els.tenantSelect && Array.isArray(data.accounts)) {
+    const seen = new Map();
+    data.accounts.forEach((acc) => {
+      if (!seen.has(acc.tenant_id)) {
+        seen.set(acc.tenant_id, acc.tenant_name || acc.tenant_id);
+      }
+    });
+    if (seen.size > 0) {
+      els.tenantSelect.innerHTML = Array.from(seen.entries())
+        .map(([tid, tname]) => `<option value="${escapeHtml(tid)}">${escapeHtml(tname)}</option>`)
+        .join("");
+      els.tenantSelect.value = state.tenantId;
+    }
+  }
   els.demoAccountsGrid.innerHTML = data.accounts
-    .map(
-      (acc) => `
+    .map((acc) => {
+      const roleTr = ROLE_LABELS_TR[acc.role] || acc.role;
+      const badgeTone = acc.role === "admin" ? "completed" : acc.role === "approver" ? "awaiting_approval" : "active";
+      const companyName = acc.tenant_name || acc.tenant_id;
+      return `
       <button class="demo-account-btn" type="button" data-user="${escapeHtml(acc.email)}">
         <strong>${escapeHtml(acc.user_name)}</strong>
-        <span>${escapeHtml(acc.tenant_id)}</span> • ${statusBadgeHtml(acc.role === "admin" ? "completed" : acc.role === "approver" ? "awaiting_approval" : "active").replace(/>[^<]+</, `>${escapeHtml(acc.role)}<`)}
+        <span>${escapeHtml(companyName)}</span> • ${statusBadgeHtml(badgeTone).replace(/>[^<]+</, `>${escapeHtml(roleTr)}<`)}
       </button>
-    `
-    )
+    `;
+    })
     .join("");
 
   document.querySelectorAll(".demo-account-btn").forEach((btn) => {
@@ -882,10 +993,16 @@ function renderOrders(orders) {
       (o) => `
       <tr>
         <td><strong>${escapeHtml(o.order_id)}</strong></td>
-        <td>${escapeHtml(o.product_id)}</td>
-        <td>${escapeHtml(o.supplier_id)}</td>
+        <td>
+          <strong>${escapeHtml(o.product_name || o.product_id)}</strong>
+          <span class="sub-code">${escapeHtml(o.product_id)}</span>
+        </td>
+        <td>
+          <strong>${escapeHtml(o.supplier_name || o.supplier_id)}</strong>
+          <span class="sub-code">${escapeHtml(o.supplier_id)}</span>
+        </td>
         <td>${escapeHtml(o.quantity)} adet</td>
-        <td><strong>${escapeHtml(o.grand_total)} ${escapeHtml(o.currency)}</strong></td>
+        <td><strong>${escapeHtml(formatMoneyTR(o.grand_total, o.currency))}</strong></td>
         <td>${escapeHtml(formatDateTR(o.estimated_delivery_date))}</td>
         <td class="muted">${escapeHtml(formatDateTimeTR(o.created_at))}</td>
         <td>${statusBadgeHtml(o.status)}</td>
@@ -1298,10 +1415,12 @@ async function loadContracts() {
   });
 
   if (!q) {
-    els.ragResultsContainer.innerHTML = `<div class="empty-state">Arama yapmak için bir sorgu yazıp "RAG ile Ara" butonuna basın.</div>`;
+    const btnLabel = state.role === "admin" ? "RAG ile Ara" : "Ara";
+    els.ragResultsContainer.innerHTML = `<div class="empty-state">Arama yapmak için bir sorgu yazıp "${btnLabel}" butonuna basın.</div>`;
   } else if (!data.search_results.length) {
     els.ragResultsContainer.innerHTML = `<div class="empty-state">Bu şirket ve filtre ayarlarıyla eşleşen aktif sözleşme maddesi bulunamadı.</div>`;
   } else {
+    const isAdmin = state.role === "admin";
     els.ragResultsContainer.innerHTML = data.search_results
       .map(
         (r) => `
@@ -1309,9 +1428,9 @@ async function loadContracts() {
           <div class="rag-hit-head">
             <div>
               <strong>${escapeHtml(r.clause_number)} — ${escapeHtml(r.title)}</strong>
-              <span class="citation-chip">${escapeHtml(r.citation)}</span>
+              ${isAdmin ? `<span class="citation-chip">${escapeHtml(r.citation)}</span>` : ""}
             </div>
-            <div>${statusBadgeHtml(r.status)} <span class="badge badge-purple">RRF: ${escapeHtml(r.rrf_score)}</span></div>
+            <div>${statusBadgeHtml(r.status)}${isAdmin ? ` <span class="badge badge-purple">RRF: ${escapeHtml(r.rrf_score)}</span>` : ""}</div>
           </div>
           <p>${escapeHtml(r.excerpt)}...</p>
         </div>
@@ -1713,13 +1832,6 @@ els.resetDemoBtn.addEventListener("click", async () => {
 els.ragSearchBtn.addEventListener("click", () => {
   clearAlert();
   loadContracts().catch((e) => showAlert(e.message, "error"));
-});
-
-document.querySelectorAll(".chip-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    els.ragQueryInput.value = btn.dataset.q;
-    loadContracts().catch((e) => showAlert(e.message, "error"));
-  });
 });
 
 els.runEvalBtn.addEventListener("click", () => {

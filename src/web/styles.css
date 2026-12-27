@@ -82,6 +82,14 @@ body {
   min-width: 0;
 }
 
+.sub-code {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
 .mobile-menu-toggle {
   display: none;
 }
@@ -727,6 +735,10 @@ th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
     padding-top: 10px;
     border-top: 1px solid var(--border);
     margin-top: 10px;
+  }
+
+  .app-shell.mobile-menu-open .sidebar {
+    position: static;
   }
 
   .app-shell.mobile-menu-open .sidebar-menu-content {

@@ -65,6 +65,10 @@ class ProcurementRepository(ABC):
         """Ürünün son N günlük stok hareketlerini getirir."""
 
     @abstractmethod
+    def list_supplier_names(self, tenant_id: str) -> dict[str, str]:
+        """Belirtilen şirketin tedarikçi kodu -> firma adı sözlüğünü döndürür."""
+
+    @abstractmethod
     def get_supplier_quotes(self, tenant_id: str, product_id: str) -> list[SupplierQuote]:
         """Bir ürün için o şirkete ait tedarikçi fiyat tekliflerini getirir."""
 
@@ -1490,6 +1494,20 @@ class SQLiteRepository(ProcurementRepository):
             return [StockMovement(**dict(row)) for row in rows]
         finally:
             self._close_if_needed(conn)
+
+    def list_supplier_names(self, tenant_id: str) -> dict[str, str]:
+        """Belirtilen şirketin tedarikçi kodu -> firma adı sözlüğünü döndürür."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT supplier_id, supplier_name FROM suppliers WHERE tenant_id = ?",
+                    (tid,),
+                ).fetchall()
+                return {str(r["supplier_id"]): str(r["supplier_name"]) for r in rows}
+            finally:
+                self._close_if_needed(conn)
 
     def get_supplier_quotes(self, tenant_id: str, product_id: str) -> list[SupplierQuote]:
         """Tedarikçi tablosuyla birleştirerek (JOIN) güncel teklifleri döndürür."""

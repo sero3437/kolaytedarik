@@ -115,8 +115,26 @@
 - [x] **Parça 4A** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase4a): AdventureWorks importer and data source document`)*:
   - **Onay Koşulları:** `USD_TO_TRY_RATE = 51.5492` (`TCMB 25.12.2026` satış kuru) kullanıcı tarafından onaylandı. [seed.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/seed.py) `refresh_demo_quote_dates` içine `tenant_anadolu` eklendi (gerçek şirketlere dokunmaz). [import_adventureworks.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/import_adventureworks.py) sipariş/talep varken normal importu durdurur; `--reset-demo` yedek alıp yalnızca `tenant_anadolu` verilerini sıfırlar (kullanıcılar korunur).
   - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **148 passed in 226.19s (0:03:46)** (`0` hata).
-- [ ] **Parça 4B** — 12 kurgusal Türkçe sözleşme (kademeli eşik, süresi dolmuş, ürün istisnası, indirimsiz), demo senaryosu ve `DEMO_MODE=true` tarayıcı kontrolü
-- [ ] Phase 5 — Dürüst AI değerlendirmesi
+- [x] **Parça 4B** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase4b): Turkish contracts and jury demo scenario`)*:
+  - **12 kurgusal Türkçe sözleşme (`data/contracts/anadolu/`):** Temel 11 maddelik test seti (`data/contracts/*.md` — `test_step3_rag.py`) hiç bozulmasın diye alt klasörde tutuldu; `src/rag/ingest.py` (`extra_contracts_dirs`) ve `src/api/app.py` (`AppRuntime.get_contract_dirs()`) `tenant_anadolu` yüklüyken otomatik indeksliyor (toplam `42` parça = `11` temel + `31` Anadolu).
+    - Kademeli eşik (`100+` uygulanır / `250+`–`300+` uygulanmaz): `AB-PRD-001` (`%8` / `%15`), `AB-PRD-002` (`%6` / `%12`), `AB-PRD-006` (`%4` / `%11`), `AB-SUP-1514` (`250+` `%10` yok), `AB-SUP-1578` (`250+` `%9` yok).
+    - Süresi dolmuş 3 kampanya: `CNT-ANADOLU-1602-2024` (`%25`), `CNT-ANADOLU-1654-2024` (`%18`), `CNT-ANADOLU-1692-2025` (`%30`).
+    - Ürüne özel kapsam: `CNT-ANADOLU-1696-2026` (`AB-PRD-005` `%7` — aynı tedarikçinin `AB-PRD-011` ürününe sızmıyor).
+    - İndirimsiz ödeme koşulu sözleşmeleri: `CNT-ANADOLU-1604-2026` (`45 gün`), `CNT-ANADOLU-1646-2026` (`60 gün`).
+  - **İndirim sonrası ucuz-yavaş / pahalı-hızlı:** 6 kritik demo ürününün tamamında (`AB-PRD-001..006`) korundu (`>= 3` şartı sağlandı).
+  - **Dürüst bütçe aşımı engeli:** [import_adventureworks.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/import_adventureworks.py) içinde `AB-PRD-036` (`Kadro Boyası — Siyah` / `PA-187B`) için `unit_budget_limit = round(min_try * 0.85, 2)` (`2.097,51 TL`) demo varsayımı olarak ayarlandı; [README_DATA_SOURCE.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/data/adventureworks/README_DATA_SOURCE.md) yeniden üretildi.
+  - **Demo hesapları & dinamik şirket seçici:** [seed.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/seed.py) `ensure_demo_users` içine 4 `anadolu.*@example.com` hesabı yalnızca `tenant_anadolu` varken ve `DEMO_MODE=true` iken eklendi; `/api/auth/accounts` `tenant_anadolu`'yu ilk sırada ve `tenant_name` ile döndürüyor, giriş kartlarında şirket adı ve Türkçe rol adı gösteriliyor.
+  - **Onay öncesi 5 düzeltme:**
+    1. `/contracts` örnek aramaları aktif şirkete göre dinamik (`AB-PRD-001` vb., `MCU-32` yalnızca Alpha/Beta).
+    2. `/orders` ve PO PDF çıktısında ürün/tedarikçi adı + küçük kod + `219.779,04 TL` biçimi (`repository.list_supplier_names`, `_format_money_tr`).
+    3. Demo giriş ekranında Anadolu Bisiklet ilk sırada, şirket adı ve Türkçe rol adı.
+    4. `/contracts` ve `/orders` başlık/etiketleri normal rollerde sade Türkçe; teknik terimler (`RAG`, `BM25`, `RRF`, `Logistics Agent`, `HITL`) yalnızca `admin`'de.
+    5. `styles.css`: `.app-shell.mobile-menu-open .sidebar { position: static; }` ile `375x812` ekranda **4 rolün tamamında** açık `Menü ☰` altında `Çıkış Yap` örtüşmesi çözüldü.
+  - **Jüri sunum senaryosu:** [DEMO_SENARYOSU.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/DEMO_SENARYOSU.md) oluşturuldu ve gerçek ekran çıktılarıyla eşlendi (`%25` çıplak aramada `0`, `2024 Tuzağı` ve `Medikal %35` aramalarında sıfır eski/cross-tenant sızıntısı dürüstçe açıklandı).
+  - **Yeni test dosyası:** [test_phase4b_contracts_and_demo.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase4b_contracts_and_demo.py) (**5/5 pass**).
+  - **Gerçek tarayıcı doğrulaması (`http://127.0.0.1:8097`, `DEMO_MODE=true`, `ui_verify_phase4b_v2.db`, `1440x900` & `375x812`):** `0` konsol/HTTP hatası; `anadolu_bogazici_disli_2026.md` (`948` bayt) indirme, `PO-18CBD15A` PDF önizleme (`Anadolu Aktarma Sistemleri A.Ş.`, `219.779,04 TL`), sade/admin ayrımı ve 4 rolün tamamında `375x812` `Çıkış Yap` tıklaması doğrulandı.
+  - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **153 passed in 228.20s (0:03:48)** (`0` hata).
+- [ ] Phase 5 — Dürüst AI değerlendirmesi (plan hazırlanıyor)
 
 ## Nasıl Devam Edilir?
 1. Yeni sohbet açıldığında önce bu dosyayı (`PROGRESS.md`) oku.

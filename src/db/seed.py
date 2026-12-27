@@ -156,6 +156,17 @@ def ensure_demo_users(repo: SQLiteRepository) -> int:
         ("usr_demo_beta_approver", "beta.approver@example.com", "Deniz Beta Müdür", "tenant_beta", "approver"),
         ("usr_demo_beta_operator", "beta.operator@example.com", "Mert Beta Operatör", "tenant_beta", "operator"),
     ]
+    # Anadolu Bisiklet A.Ş. demo hesapları yalnızca bu şirket içe aktarıldığında eklenir;
+    # böylece mevcut testler ve değerlendirme sınavı (Alpha/Beta) hiç etkilenmez.
+    if repo.get_tenant("tenant_anadolu") is not None:
+        demo_specs.extend(
+            [
+                ("usr_demo_anadolu_admin", "anadolu.admin@example.com", "Zeynep Anadolu Admin", "tenant_anadolu", "admin"),
+                ("usr_demo_anadolu_approver", "anadolu.approver@example.com", "Kemal Anadolu Müdür", "tenant_anadolu", "approver"),
+                ("usr_demo_anadolu_operator", "anadolu.operator@example.com", "Emre Anadolu Operatör", "tenant_anadolu", "operator"),
+                ("usr_demo_anadolu_viewer", "anadolu.viewer@example.com", "Elif Anadolu İzleyici", "tenant_anadolu", "viewer"),
+            ]
+        )
     created = 0
     for uid, email, display_name, tid, role in demo_specs:
         if repo.get_user_by_email(email) is None:

@@ -332,8 +332,9 @@ def import_adventureworks_data(
             min_lead = min(q["adj_lead"] for q in product_quotes)
             reorder_point = daily_burn * min_lead
             target_stock = max(current_stock + max_moq + 100, 180)
-            max_try = max(q["try_price"] for q in product_quotes)
-            unit_budget_limit = round(max_try * 1.12, 2)
+            min_try = min(q["try_price"] for q in product_quotes)
+            # Demo varsayımı: tüm tekliflerin bütçe dışı kaldığı dürüst engelleme örneği
+            unit_budget_limit = round(min_try * 0.85, 2)
         else:
             for pv in pvs:
                 vid = pv[1]
@@ -553,12 +554,14 @@ def write_data_source_doc(summary: dict, data_dir: str = "data/adventureworks") 
         "| `daily_burn_rate` (`stock_movements`) | Son 14 gün; sağlıklı ürünlerde teslim süresine göre (`inv / (min_lead * 2.5)`), demo ürünlerinde `10-12 adet/gün`, `PA-187B` için `5 adet/gün` | Demo varsayımı |",
         "| `reorder_point` | Sağlıklı: `daily_burn * min_lead`; demo kritik: `daily_burn * (slow_lead + 1)` | Demo varsayımı |",
         "| `target_stock` | Her üründe `target_stock - current_stock >= moq` şartını sağlar (`MOQ = 100 / 20`) | Demo varsayımı |",
-        "| `unit_budget_limit` | En yüksek aday TRY birim fiyatının `%112–%115`'i (hızlı seçenek bütçe içi kalır) | Demo varsayımı |",
+        "| `unit_budget_limit` | Sağlıklı ve 6 demo trade-off ürününde en yüksek aday TRY birim fiyatının `%112–%115`'i (hızlı seçenek bütçe içi kalır); `PA-187B` (`AB-PRD-036`) için en düşük teklifin `%85`'i (dürüst bütçe aşımı engeli) | Demo varsayımı |",
         "| `supplier_name` | Kurgusal Türkçe firma adları (aşağıdaki eşleme tablosu) | Kurgusal |",
         "",
         "## 5. Demo İçin Değiştirilen Ucuz-Yavaş / Pahalı-Hızlı Teklifler",
         "Aşağıdaki 6 kritik üründe hem ucuz-yavaş hem pahalı-hızlı seçenek 1. tur teslimat sınırında (`<= 10 gün`)",
-        "karşılaştırılsın diye teslim süresi (ve fiyatı eşit olanlarda hızlı tedarikçi fiyatı) açıkça demo varsayımı olarak düzenlendi:",
+        "karşılaştırılsın diye teslim süresi (ve fiyatı eşit olanlarda hızlı tedarikçi fiyatı) açıkça demo varsayımı olarak düzenlendi.",
+        "Ayrıca 7. kritik ürün olan **`Kadro Boyası — Siyah` (`PA-187B` / `AB-PRD-036`)** için ham teslim süresi (16–17 gün) ve stok (47 adet) korunmuş, ancak `unit_budget_limit` değeri en düşük teklifin `%85`'ine çekilerek tüm tekliflerin bütçe dışı kaldığı dürüst engelleme senaryosu oluşturulmuştur (bkz. `DEMO_SENARYOSU.md`).",
+        "Bu şirkete ait 12 kurgusal Türkçe sözleşme, mevcut testlerin kullandığı 11 temel maddeye dokunmadan `data/contracts/anadolu/` alt klasöründe tutulur.",
         "",
         "| Ürün | SKU | Tedarikçi | Orijinal USD | Demo USD | Demo TRY | Orijinal Gün | Demo Gün |",
         "|---|---|---|---:|---:|---:|---:|---:|",
