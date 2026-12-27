@@ -156,7 +156,7 @@ def build_procurement_graph(
         )
 
     def contract_rag_node(state: ProcurementState) -> dict:
-        return run_contract_agent(state=state, store=store, llm=llm)
+        return run_contract_agent(state=state, store=store, llm=llm, repo=repo)
 
     def procurement_node(state: ProcurementState) -> dict:
         return run_procurement_agent(state=state, repo=repo, llm=llm)

@@ -41,12 +41,23 @@ class ProcurementNarrative(BaseModel):
 def _match_supplier_contract_benefits(
     supplier_id: str,
     clauses: list[ContractClause],
+    product_id: Optional[str] = None,
 ) -> tuple[float, list[str], Optional[int]]:
     """
-    Belirli bir tedarikçiye ait aktif sözleşme maddelerinden en yüksek indirim oranını,
+    Belirli bir tedarikçiye ait aktif sözleşme maddelerinden, ürün kapsamına
+    (product_scope: ['all'] veya ilgili product_id) uyan en yüksek indirim oranını,
     ödeme vadesini ve tüm kaynak referanslarını (citation) toplar.
     """
-    supplier_clauses = [c for c in clauses if c.supplier_id == supplier_id]
+    def _matches_product(clause: ContractClause) -> bool:
+        if product_id is None:
+            return True
+        scope = [s.strip().lower() for s in (clause.product_scope or ["all"])]
+        return "all" in scope or product_id.strip().lower() in scope
+
+    supplier_clauses = [
+        c for c in clauses
+        if c.supplier_id == supplier_id and _matches_product(c)
+    ]
     if not supplier_clauses:
         return 0.0, [], None
 
@@ -96,15 +107,39 @@ def run_procurement_agent(
     calc_tool = proc_tools["calculate_order_cost"]
     budget_tool = proc_tools["check_budget_compliance"]
 
-    # Her teklif için sözleşme indirimi + Python maliyet + bütçe kontrolü
+    # Her teklif için para birimi uyumluluğu + sözleşme indirimi + Python maliyet + bütçe kontrolü
+    base_currency = "TRY"
     candidates: list[dict] = []
     rejected_for_budget: list[str] = []
     over_budget_items: list[SupplierComparisonItem] = []
+    currency_mismatch_items: list[SupplierComparisonItem] = []
 
     for quote in quotes:
+        quote_currency = (quote.currency or "TRY").strip().upper()
+        if quote_currency != base_currency:
+            currency_mismatch_items.append(
+                SupplierComparisonItem(
+                    supplier_id=quote.supplier_id,
+                    supplier_name=quote.supplier_name,
+                    unit_price=quote.unit_price,
+                    grand_total=None,
+                    discount_rate=0.0,
+                    lead_time_days=quote.lead_time_days,
+                    moq=quote.moq,
+                    reliability_score=quote.reliability_score,
+                    status="filtered_out",
+                    reason=(
+                        f"Para birimi uyuşmazlığı: {quote_currency} teklifi "
+                        f"{base_currency} baz para birimiyle doğrudan karşılaştırılamaz."
+                    ),
+                )
+            )
+            continue
+
         discount_rate, citations, payment_days = _match_supplier_contract_benefits(
             supplier_id=quote.supplier_id,
             clauses=clauses,
+            product_id=product_id,
         )
         cost_dict = calc_tool.invoke(
             {
@@ -275,6 +310,7 @@ def run_procurement_agent(
             )
 
     compared_suppliers.extend(over_budget_items)
+    compared_suppliers.extend(currency_mismatch_items)
 
     # Supplier Research aşamasında tarih, MOQ veya teslim süresi nedeniyle elenen ham teklifleri de ekle
     evaluated_ids = {item.supplier_id for item in compared_suppliers}

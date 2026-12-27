@@ -7,6 +7,8 @@
 #   4. Eksik ürün: Paralel ajanlara hiç girmeden doğrudan güvenli eskalasyona gitme
 # ==============================================================================
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from src.db.repository import SQLiteRepository
@@ -109,7 +111,7 @@ def test_retry_loop_relaxes_criteria_and_recovers(
                 currency, lead_time_days, moq, valid_until
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("tenant_alpha", "SUP-SLOW", "PRD-RETRY", 400.0, "TRY", 15, 10, "2027-01-01"),
+            ("tenant_alpha", "SUP-SLOW", "PRD-RETRY", 400.0, "TRY", 15, 10, (datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d")),
         )
 
     # Tur 1 (max 10 gün): Teklif bulunamaz -> Router geri döngüyü tetikler!

@@ -38,11 +38,14 @@ from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import MemorySaver
 from pydantic import BaseModel, Field
 
+from src.agents.contract_agent import run_contract_agent
+from src.agents.procurement_agent import _match_supplier_contract_benefits
 from src.config.llm_factory import _is_missing_key, get_llm
 from src.config.settings import get_settings
 from src.db.repository import SQLiteRepository
 from src.db.seed import seed_database, seed_database_if_empty
 from src.eval import run_evaluation_suite
+from src.schemas.models import ApprovalDecision, InventoryAnalysis
 from src.graph import (
     build_procurement_graph,
     resume_procurement_approval,
@@ -267,6 +270,8 @@ class AppRuntime:
         self._login_attempts: dict[str, list[float]] = {}
         # Eşzamanlı onay yarışını (race condition) engelleyen thread_id bazlı kilitler
         self._decision_locks: dict[str, threading.Lock] = {}
+        # Eşzamanlı workflow/start çağrıları için (tenant_id, product_id) atomik rezervasyon kümesi
+        self._in_flight_starts: set[tuple[str, str]] = set()
         self._locks_guard = threading.Lock()
 
     def get_decision_lock(self, thread_id: str) -> threading.Lock:
@@ -611,30 +616,67 @@ def create_app(
         try:
             session = runtime.get_valid_session(authorization)
             ctx = runtime.resolve_context(authorization)
-            graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
-            mode = "live_gemini" if payload.use_live_llm else "offline"
-            thread_id, state = start_procurement_workflow(
-                graph=graph,
-                tenant_id=ctx.tenant_id,
-                product_id=payload.product_id,
-                max_retries=runtime.settings.max_procurement_retries,
-                context=ctx,
-            )
+
+            # Aynı (tenant_id, product_id) için grafı çalıştırmadan ÖNCE atomik rezervasyon al
+            product_key = (ctx.tenant_id, payload.product_id)
+            with runtime._locks_guard:
+                active_pending = next(
+                    (
+                        s for s in runtime.sessions.values()
+                        if s.get("tenant_id") == ctx.tenant_id
+                        and s.get("product_id") == payload.product_id
+                        and s.get("status") == "awaiting_approval"
+                    ),
+                    None,
+                )
+                if active_pending is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"'{payload.product_id}' ürünü için zaten onay bekleyen bir sipariş talebi "
+                            f"var ({active_pending['thread_id']}). Önce onu onaylayın veya reddedin."
+                        ),
+                    )
+                if product_key in runtime._in_flight_starts:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"'{payload.product_id}' ürünü için şu anda başlatılmakta olan "
+                            "başka bir satın alma süreci var. Lütfen birkaç saniye sonra tekrar kontrol edin."
+                        ),
+                    )
+                runtime._in_flight_starts.add(product_key)
+
+            try:
+                graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
+                mode = "live_gemini" if payload.use_live_llm else "offline"
+                thread_id, state = start_procurement_workflow(
+                    graph=graph,
+                    tenant_id=ctx.tenant_id,
+                    product_id=payload.product_id,
+                    max_retries=runtime.settings.max_procurement_retries,
+                    context=ctx,
+                )
+                serialized = _serialize_state(
+                    thread_id=thread_id,
+                    state=state,
+                    tracer=runtime.tracer,
+                    mode=mode,
+                )
+                serialized["initiated_by_username"] = session["base_username"]
+                serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
+                runtime.sessions[thread_id] = serialized
+                return serialized
+            finally:
+                # Hata alsa da awaiting_approval dışında bitse de rezervasyonu güvenli şekilde serbest bırak
+                with runtime._locks_guard:
+                    runtime._in_flight_starts.discard(product_key)
+        except HTTPException:
+            raise
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        serialized = _serialize_state(
-            thread_id=thread_id,
-            state=state,
-            tracer=runtime.tracer,
-            mode=mode,
-        )
-        serialized["initiated_by_username"] = session["base_username"]
-        serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
-        runtime.sessions[thread_id] = serialized
-        return serialized
 
     @app.post("/api/workflows/{thread_id}/decision")
     def decide_workflow_endpoint(
@@ -657,6 +699,13 @@ def create_app(
                         "'approve_order' işlemini yapma yetkisine sahip değil!"
                     )
 
+                # Cross-Tenant kontrolü: Bayat onay kontrolünden ÖNCE çalışmalı (403 dönmeli!)
+                if existing is not None and existing.get("tenant_id") != ctx.tenant_id:
+                    raise PermissionError(
+                        f"Cross-Tenant yetki ihlali: '{thread_id}' süreci '{existing.get('tenant_id')}' "
+                        f"şirketine ait; '{ctx.tenant_id}' yetkilisi onay/red veremez!"
+                    )
+
                 # Görevler Ayrılığı (Separation of Duties): Başlatan kişi kendi sürecini onaylayamaz!
                 # Yalnızca DEMO_MODE=true iken tek-admin demo akışı için istisna tanınır.
                 if (
@@ -668,7 +717,145 @@ def create_app(
                         "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız satın alma sürecini onaylayamazsınız!"
                     )
 
+                # Yalnızca 'awaiting_approval' durumundaki talepler onaylanabilir veya reddedilebilir
+                if existing is not None and existing.get("status") != "awaiting_approval":
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"'{thread_id}' talebi onay beklemiyor "
+                            f"(mevcut durum: '{existing.get('status')}')."
+                        ),
+                    )
+
                 graph = runtime.get_graph(use_live_llm=use_live)
+
+                # Bayat onay (Stale approval) kontrolü: Onay anında fiyat, geçerlilik, teslim süresi,
+                # para birimi, MOQ, sözleşme indirimi ve ihtiyaç miktarı yeniden doğrulanır.
+                if payload.decision == "approved" and existing is not None and existing.get("recommendation"):
+                    rec_data = existing["recommendation"]
+                    prod_id = existing["product_id"]
+                    sel_sup_id = rec_data["selected_supplier_id"]
+                    quoted_unit_price = float(rec_data["cost_breakdown"]["unit_price"])
+                    quoted_currency = str(rec_data["cost_breakdown"]["currency"]).strip().upper()
+                    quoted_discount = float(rec_data["cost_breakdown"]["discount_rate"])
+                    quoted_lead_time = int(rec_data["expected_delivery_days"])
+                    rec_qty = int(rec_data["quantity"])
+
+                    # Önceki MOQ değerini compared_suppliers listesinden oku
+                    prev_comp = next(
+                        (
+                            c for c in (rec_data.get("compared_suppliers") or [])
+                            if c.get("supplier_id") == sel_sup_id
+                        ),
+                        None,
+                    )
+                    quoted_moq = int(prev_comp["moq"]) if prev_comp and prev_comp.get("moq") is not None else None
+
+                    product_now = runtime.repo.get_product(ctx.tenant_id, prod_id)
+                    stale_reasons: list[str] = []
+                    if product_now is None:
+                        stale_reasons.append(f"Ürün ('{prod_id}') artık envanterde bulunmuyor.")
+                    else:
+                        open_qty_now = runtime.repo.get_open_order_quantity(ctx.tenant_id, prod_id)
+                        required_qty_now = max(0, product_now.target_stock - (product_now.current_stock + open_qty_now))
+                        # İhtiyaç onaylanan miktardan BÜYÜK veya EŞİTSE onaya izin ver (ör. 1 adet tüketim).
+                        # Yalnızca ihtiyaç onaylanan miktarın ALTINA düştüyse iptal et.
+                        if required_qty_now < rec_qty:
+                            stale_reasons.append(
+                                f"Gerekli sipariş miktarı onaylanan miktarın altına düşmüş "
+                                f"(onaylanan: {rec_qty} adet, güncel ihtiyaç: {required_qty_now} adet; "
+                                f"stok={product_now.current_stock}, açık sipariş={open_qty_now})."
+                            )
+
+                    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    quotes_now = runtime.repo.get_supplier_quotes(ctx.tenant_id, prod_id)
+                    quote_now = next((q for q in quotes_now if q.supplier_id == sel_sup_id), None)
+                    if quote_now is None:
+                        stale_reasons.append(f"Seçilen tedarikçinin ('{sel_sup_id}') teklifi artık mevcut değil.")
+                    else:
+                        if quote_now.valid_until < today_str:
+                            stale_reasons.append(
+                                f"Seçilen tedarikçinin teklif süresi dolmuş ({quote_now.valid_until})."
+                            )
+                        if abs(float(quote_now.unit_price) - quoted_unit_price) > 1e-6:
+                            stale_reasons.append(
+                                f"Birim fiyat değişmiş (eski: {quoted_unit_price}, güncel: {quote_now.unit_price})."
+                            )
+                        if int(quote_now.lead_time_days) != quoted_lead_time:
+                            stale_reasons.append(
+                                f"Teslim süresi değişmiş (eski: {quoted_lead_time} gün, güncel: {quote_now.lead_time_days} gün)."
+                            )
+                        if str(quote_now.currency).strip().upper() != quoted_currency:
+                            stale_reasons.append(
+                                f"Para birimi değişmiş (eski: {quoted_currency}, güncel: {quote_now.currency})."
+                            )
+                        if quoted_moq is not None and int(quote_now.moq) != quoted_moq:
+                            stale_reasons.append(
+                                f"Minimum sipariş adedi (MOQ) değişmiş (eski: {quoted_moq}, güncel: {quote_now.moq})."
+                            )
+                        elif rec_qty < int(quote_now.moq):
+                            stale_reasons.append(
+                                f"Sipariş miktarı ({rec_qty}) güncel MOQ ({quote_now.moq}) altında kaldı."
+                            )
+
+                        # Sözleşme indirimini deterministik olarak yeniden hesapla ve doğrula
+                        inv_snapshot = existing.get("inventory_analysis")
+                        inv_obj = (
+                            InventoryAnalysis(**inv_snapshot)
+                            if isinstance(inv_snapshot, dict)
+                            else None
+                        )
+                        recheck_contract = run_contract_agent(
+                            state={
+                                "tenant_id": ctx.tenant_id,
+                                "product_id": prod_id,
+                                "supplier_quotes": [quote_now],
+                                "inventory_analysis": inv_obj,
+                            },
+                            store=runtime.store,
+                            llm=None,
+                            repo=runtime.repo,
+                        )
+                        fresh_discount, _, _ = _match_supplier_contract_benefits(
+                            supplier_id=sel_sup_id,
+                            clauses=recheck_contract.get("contract_clauses") or [],
+                            product_id=prod_id,
+                        )
+                        if abs(fresh_discount - quoted_discount) > 1e-6:
+                            stale_reasons.append(
+                                f"Sözleşme indirim oranı değişmiş (eski: %{quoted_discount}, güncel: %{fresh_discount})."
+                            )
+
+                    if stale_reasons:
+                        reason_text = " ".join(stale_reasons)
+                        existing["status"] = "cancelled"
+                        existing["errors"] = list(existing.get("errors") or []) + [
+                            f"Bayat onay engellendi: {reason_text}"
+                        ]
+                        existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        runtime.sessions[thread_id] = existing
+                        # Graf thread'ini de kapat ki fiyat eski haline dönse bile tekrar onaylanamasın
+                        graph_config = {"configurable": {"thread_id": thread_id}}
+                        graph.update_state(
+                            graph_config,
+                            {
+                                "status": "cancelled",
+                                "current_step": "cancelled",
+                                "approval": ApprovalDecision(
+                                    status="rejected",
+                                    approver_name="Sistem",
+                                    comment=f"Bayat onay nedeniyle kapatıldı: {reason_text}",
+                                ),
+                            },
+                            as_node="reject_order",
+                        )
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Onay bekleyen teklif güncelliğini yitirdi; sipariş oluşturulmadı ve "
+                                f"eski talep kapatıldı. Lütfen yeni bir karşılaştırma başlatın. ({reason_text})"
+                            ),
+                        )
                 final_state = resume_procurement_approval(
                     graph=graph,
                     thread_id=thread_id,

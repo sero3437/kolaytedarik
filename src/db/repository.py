@@ -15,6 +15,7 @@
 # ==============================================================================
 
 import sqlite3
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
@@ -93,6 +94,8 @@ class SQLiteRepository(ProcurementRepository):
         self.db_path = db_path
         self._is_memory = db_path == ":memory:"
         self._memory_conn: Optional[sqlite3.Connection] = None
+        # Paralel ajan thread'lerinin aynı bellek-içi SQLite bağlantısını güvenle kullanması için kilit
+        self._lock = threading.RLock()
 
         if self._is_memory:
             # Bellek içi (":memory:") veritabanı testlerde kullanılır; her çağrıda kapanırsa
@@ -109,8 +112,9 @@ class SQLiteRepository(ProcurementRepository):
             assert self._memory_conn is not None
             return self._memory_conn
 
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row  # satır["product_id"] gibi okunabilir erişim sağlar
+        conn.execute("PRAGMA busy_timeout = 5000")
         return conn
 
     def _close_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -335,25 +339,26 @@ class SQLiteRepository(ProcurementRepository):
     def get_supplier_quotes(self, tenant_id: str, product_id: str) -> list[SupplierQuote]:
         """Tedarikçi tablosuyla birleştirerek (JOIN) güncel teklifleri döndürür."""
         tid = _require_tenant_id(tenant_id)
-        conn = self._connect()
-        try:
-            # JOIN'de bile hem sq.tenant_id hem s.tenant_id kontrolü yapılır -> tam izolasyon!
-            rows = conn.execute(
-                """
-                SELECT sq.tenant_id, sq.supplier_id, s.supplier_name, sq.product_id,
-                       sq.unit_price, sq.currency, sq.lead_time_days, sq.moq,
-                       s.reliability_score, sq.valid_until
-                FROM supplier_quotes sq
-                INNER JOIN suppliers s
-                    ON sq.tenant_id = s.tenant_id AND sq.supplier_id = s.supplier_id
-                WHERE sq.tenant_id = ? AND sq.product_id = ?
-                ORDER BY sq.unit_price ASC
-                """,
-                (tid, product_id),
-            ).fetchall()
-            return [SupplierQuote(**dict(row)) for row in rows]
-        finally:
-            self._close_if_needed(conn)
+        with self._lock:
+            conn = self._connect()
+            try:
+                # JOIN'de bile hem sq.tenant_id hem s.tenant_id kontrolü yapılır -> tam izolasyon!
+                rows = conn.execute(
+                    """
+                    SELECT sq.tenant_id, sq.supplier_id, s.supplier_name, sq.product_id,
+                           sq.unit_price, sq.currency, sq.lead_time_days, sq.moq,
+                           s.reliability_score, sq.valid_until
+                    FROM supplier_quotes sq
+                    INNER JOIN suppliers s
+                        ON sq.tenant_id = s.tenant_id AND sq.supplier_id = s.supplier_id
+                    WHERE sq.tenant_id = ? AND sq.product_id = ?
+                    ORDER BY sq.unit_price ASC
+                    """,
+                    (tid, product_id),
+                ).fetchall()
+                return [SupplierQuote(**dict(row)) for row in rows]
+            finally:
+                self._close_if_needed(conn)
 
     def create_purchase_order(
         self,
@@ -382,38 +387,74 @@ class SQLiteRepository(ProcurementRepository):
             created_at=now.isoformat(),
         )
 
-        conn = self._connect()
-        try:
-            with conn:
+        with self._lock:
+            conn = self._connect()
+            try:
+                # Manuel write-transaction (BEGIN IMMEDIATE): Eşzamanlı iki bağlantı aynı anda
+                # SELECT yapıp çift sipariş yazamasın diye yazma kilidini kontrolün EN BAŞINDA alıyoruz.
+                conn.execute("BEGIN IMMEDIATE")
                 try:
-                    conn.execute(
+                    prod_row = conn.execute(
                         """
-                        INSERT INTO purchase_orders (
-                            tenant_id, order_id, product_id, supplier_id, quantity,
-                            grand_total, currency, status, estimated_delivery_date, created_at, thread_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        SELECT current_stock, target_stock
+                        FROM products
+                        WHERE tenant_id = ? AND product_id = ?
                         """,
-                        (
-                            order.tenant_id,
-                            order.order_id,
-                            order.product_id,
-                            order.supplier_id,
-                            order.quantity,
-                            order.grand_total,
-                            order.currency,
-                            order.status,
-                            order.estimated_delivery_date,
-                            order.created_at,
-                            thread_id,
-                        ),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise ValueError(
-                        f"Bu iş akışı (thread_id={thread_id}) için zaten bir sipariş oluşturulmuş."
-                    ) from exc
-            return order
-        finally:
-            self._close_if_needed(conn)
+                        (tid, product_id),
+                    ).fetchone()
+                    if prod_row is not None:
+                        open_row = conn.execute(
+                            """
+                            SELECT COALESCE(SUM(quantity), 0) AS total_qty
+                            FROM purchase_orders
+                            WHERE tenant_id = ? AND product_id = ? AND status IN ('created', 'in_transit')
+                            """,
+                            (tid, product_id),
+                        ).fetchone()
+                        open_qty = int(open_row["total_qty"]) if open_row is not None else 0
+                        current_stock = int(prod_row["current_stock"])
+                        target_stock = int(prod_row["target_stock"])
+                        if open_qty > 0 and (current_stock + open_qty) >= target_stock:
+                            raise ValueError(
+                                f"'{product_id}' ürünü için açık siparişler ({open_qty} adet) ve "
+                                f"mevcut stok ({current_stock} adet) hedef stoğu ({target_stock} adet) "
+                                "zaten karşılıyor; çift sipariş engellendi."
+                            )
+
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO purchase_orders (
+                                tenant_id, order_id, product_id, supplier_id, quantity,
+                                grand_total, currency, status, estimated_delivery_date, created_at, thread_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                order.tenant_id,
+                                order.order_id,
+                                order.product_id,
+                                order.supplier_id,
+                                order.quantity,
+                                order.grand_total,
+                                order.currency,
+                                order.status,
+                                order.estimated_delivery_date,
+                                order.created_at,
+                                thread_id,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ValueError(
+                            f"Bu iş akışı (thread_id={thread_id}) için zaten bir sipariş oluşturulmuş."
+                        ) from exc
+                    conn.commit()
+                    return order
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
 
     def get_purchase_order(self, tenant_id: str, order_id: str) -> Optional[LogisticsOrder]:
         """Siparişi yalnızca kendi şirketi (tenant_id) sorguluyorsa döndürür."""

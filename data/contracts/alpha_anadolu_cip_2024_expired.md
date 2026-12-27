@@ -5,6 +5,8 @@ supplier_id: SUP-A1
 supplier_name: Anadolu Çip Tedarik A.Ş.
 status: expired
 effective_year: 2024
+product_scope:
+  - PRD-001
 ---
 
 # Eski Dönem Tedarik Sözleşmesi (2024 — SÜRESİ DOLMUŞTUR)

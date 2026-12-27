@@ -80,6 +80,17 @@ def _build_chroma_where(
     return {"$and": conditions}
 
 
+def _parse_product_scope_meta(raw_value: Any) -> list[str]:
+    """ChromaDB'den virgülle ayrılmış metin olarak gelen product_scope değerini listeye çevirir."""
+    if raw_value is None:
+        return ["all"]
+    text = str(raw_value).strip()
+    if not text or text.lower() == "all":
+        return ["all"]
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    return parts or ["all"]
+
+
 def _chunk_from_chroma_record(chunk_id: str, document: str, meta: dict[str, Any]) -> ContractChunk:
     """ChromaDB'den dönen ham kayıt ve metadata sözlüğünü tekrar ContractChunk nesnesine çevirir."""
     return ContractChunk(
@@ -95,6 +106,7 @@ def _chunk_from_chroma_record(chunk_id: str, document: str, meta: dict[str, Any]
         title=str(meta["title"]),
         source_file=str(meta["source_file"]),
         citation=str(meta["citation"]),
+        product_scope=_parse_product_scope_meta(meta.get("product_scope")),
     )
 
 
@@ -156,6 +168,7 @@ class ChromaHybridContractStore(ContractSearchStore):
                 "title": c.title,
                 "source_file": c.source_file,
                 "citation": c.citation,
+                "product_scope": ",".join(c.product_scope) if c.product_scope else "all",
             }
             for c in chunks
         ]

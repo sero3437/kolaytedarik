@@ -9,6 +9,8 @@
 #   6. LLMFactory hata kontrolü (eksik API key için anlaşılır uyarı)
 # ==============================================================================
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
@@ -121,7 +123,7 @@ def test_langgraph_parallel_nodes_merge_audit_log_with_reducer() -> None:
             lead_time_days=5,
             moq=50,
             reliability_score=4.8,
-            valid_until="2027-01-01",
+            valid_until=(datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d"),
         )
         return {
             "supplier_quotes": [quote],

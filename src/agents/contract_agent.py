@@ -16,6 +16,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from src.db.repository import ProcurementRepository
 from src.rag.embeddings import normalize_turkish_text
 from src.rag.store import ContractSearchStore, SearchResult
 from src.schemas.models import ContractClause
@@ -119,6 +120,7 @@ def extract_clauses_deterministic(
                 ),
                 payment_terms_days=_infer_payment_days(summary, chunk.title),
                 citation=chunk.citation,
+                product_scope=list(chunk.product_scope),
             )
         )
     return clauses
@@ -128,13 +130,15 @@ def run_contract_agent(
     state: ProcurementState,
     store: ContractSearchStore,
     llm: Optional[BaseChatModel] = None,
+    repo: Optional[ProcurementRepository] = None,
 ) -> dict:
     """
     LangGraph grafının 'contract_rag' düğümünde çalışacak uzman ajan fonksiyonu.
     - State'ten tenant_id, product_id ve tedarikçi listesini okur.
+    - Paralel çalıştığında supplier_quotes boş olabilir; repo verilmişse ürünün
+      tedarikçi ID'lerini doğrudan veritabanından okuyup her birini ayrı arar.
     - Aktif sözleşmelerde Hibrit Arama (Vektör + BM25) yapar.
-    - LLM verilmişse Structured Output + Citation Guardrail ile madde çıkarır;
-      LLM verilmemişse deterministik çıkarıcıyı çalıştırır.
+    - LLM verilmişse Structured Output + Citation/Metadata/Vade Guardrail uygular.
     """
     tenant_id = state["tenant_id"]
     product_id = state["product_id"]
@@ -142,6 +146,10 @@ def run_contract_agent(
 
     # Teklif alınan benzersiz tedarikçileri topla (sırasını koruyarak)
     supplier_ids = list(dict.fromkeys(q.supplier_id for q in quotes))
+    # Paralel çalışmada supplier_quotes henüz boşsa tedarikçileri repo üzerinden oku
+    if not supplier_ids and repo is not None:
+        repo_quotes = repo.get_supplier_quotes(tenant_id=tenant_id, product_id=product_id)
+        supplier_ids = list(dict.fromkeys(q.supplier_id for q in repo_quotes))
 
     search_query = f"{product_id} toplu alım indirimi iskonto ödeme vadesi teslimat süresi gecikme cezası"
 
@@ -230,8 +238,20 @@ def run_contract_agent(
                     f"Contract Agent halüsinasyon engeli: Geçersiz kaynak '{clause.citation}' reddedildi."
                 )
                 continue
+
+            source_chunk = chunk_by_citation[clause.citation]
+            # LLM metadata alanlarını uyduramasın diye kimlik/madde/kapsam doğrudan kaynak parçadan alınır
+            if (
+                clause.supplier_id != source_chunk.supplier_id
+                or clause.contract_id != source_chunk.contract_id
+                or clause.clause_number != source_chunk.clause_number
+            ):
+                audit_notes.append(
+                    f"Contract Agent guardrail: '{clause.citation}' için LLM metadata değerleri "
+                    "kaynak parçadaki gerçek değerlerle değiştirildi."
+                )
+
             if clause.discount_rate is not None:
-                source_chunk = chunk_by_citation[clause.citation]
                 expected_rate = _infer_discount_rate(
                     source_chunk.text,
                     source_chunk.title,
@@ -251,7 +271,27 @@ def run_contract_agent(
                         f"bildirilen %{clause.discount_rate} oranı madde metniyle uyuşmuyor."
                     )
                     continue
-            validated_clauses.append(clause)
+
+            # Ödeme vadesi (payment_terms_days) doğrulaması: uydurma vade günlerini engelle
+            if clause.payment_terms_days is not None:
+                expected_days = _infer_payment_days(source_chunk.text, source_chunk.title)
+                if expected_days is None or clause.payment_terms_days != expected_days:
+                    blocked_count += 1
+                    errors.append(
+                        f"Contract Agent vade doğrulama engeli: '{clause.citation}' için "
+                        f"bildirilen {clause.payment_terms_days} gün vade madde metniyle uyuşmuyor."
+                    )
+                    continue
+
+            validated_clause = clause.model_copy(
+                update={
+                    "supplier_id": source_chunk.supplier_id,
+                    "contract_id": source_chunk.contract_id,
+                    "clause_number": source_chunk.clause_number,
+                    "product_scope": list(source_chunk.product_scope),
+                }
+            )
+            validated_clauses.append(validated_clause)
 
         audit_notes.append(
             f"Contract Agent (LLM): {len(validated_clauses)} kaynaklı madde doğrulandı"

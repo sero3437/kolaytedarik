@@ -5,6 +5,8 @@ supplier_id: SUP-B1
 supplier_name: Gizli Medikal Tedarik
 status: active
 effective_year: 2026
+product_scope:
+  - PRD-001
 ---
 
 # Stratejik Medikal Tedarik Sözleşmesi (2026)

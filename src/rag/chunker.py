@@ -34,6 +34,10 @@ class ContractChunk(BaseModel):
     title: str = Field(..., min_length=1, description="Madde başlığı")
     source_file: str = Field(..., min_length=1, description="Kaynak dosya adı")
     citation: str = Field(..., min_length=1, description="Zorunlu kaynak gösterim metni")
+    product_scope: list[str] = Field(
+        default_factory=lambda: ["all"],
+        description="Sözleşmenin geçerli olduğu ürün kodları veya ['all']",
+    )
 
 
 # Sözleşme başındaki "--- ... ---" YAML üst bilgi bloğunu yakalayan düzenli ifade (regex)
@@ -95,6 +99,16 @@ def parse_and_chunk_contract(
     if not headings:
         raise ValueError(f"{file_path.name} içinde '## Madde X: Başlık' biçiminde madde bulunamadı.")
 
+    # Ürün kapsamı (product_scope): list[str] veya 'all'; eksikse geriye dönük uyumlu ['all']
+    raw_scope = meta.get("product_scope", "all")
+    if isinstance(raw_scope, str):
+        cleaned_scope = raw_scope.strip()
+        product_scope = ["all"] if not cleaned_scope or cleaned_scope.lower() == "all" else [cleaned_scope]
+    elif isinstance(raw_scope, list):
+        product_scope = [str(item).strip() for item in raw_scope if str(item).strip()] or ["all"]
+    else:
+        product_scope = ["all"]
+
     source_file = file_path.name
     contract_id = str(meta["contract_id"])
     chunks: list[ContractChunk] = []
@@ -134,6 +148,7 @@ def parse_and_chunk_contract(
                     title=title,
                     source_file=source_file,
                     citation=citation,
+                    product_scope=product_scope,
                 )
             )
 

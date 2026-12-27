@@ -145,14 +145,57 @@ def seed_database_if_empty(repo: SQLiteRepository) -> bool:
     return False
 
 
+def refresh_demo_quote_dates(repo: SQLiteRepository, days_valid: int = 45) -> int:
+    """
+    Mevcut siparişlere ve ürün stoklarına HİÇ dokunmadan yalnızca demo şirketlere
+    (tenant_alpha, tenant_beta) ait supplier_quotes.valid_until tarihlerini yeniler.
+    """
+    if days_valid < 1:
+        raise ValueError("days_valid en az 1 olmalıdır.")
+    new_valid_until = (datetime.now(timezone.utc) + timedelta(days=days_valid)).strftime("%Y-%m-%d")
+    conn = repo._connect()
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                UPDATE supplier_quotes
+                SET valid_until = ?
+                WHERE tenant_id IN ('tenant_alpha', 'tenant_beta')
+                """,
+                (new_valid_until,),
+            )
+            return int(cursor.rowcount)
+    finally:
+        repo._close_if_needed(conn)
+
+
 # Bu blok sadece dosya doğrudan terminalden ("python -m src.db.seed") çalıştırıldığında çalışır.
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="ProcureAI demo veritabanı aracı")
+    parser.add_argument(
+        "--refresh-quotes",
+        action="store_true",
+        help="Sipariş ve stoklara dokunmadan yalnızca demo teklif tarihlerini yeniler.",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=45,
+        help="Tekliflerin bugünden itibaren kaç gün geçerli olacağı (varsayılan: 45).",
+    )
+    args = parser.parse_args()
+
     settings = get_settings()
     repository = SQLiteRepository(db_path=settings.database_path)
-    seed_database(repository)
-
-    alpha_critical = repository.list_critical_products("tenant_alpha")
-    beta_critical = repository.list_critical_products("tenant_beta")
-    print(f"Veritabanı hazırlandı: {settings.database_path}")
-    print(f"- tenant_alpha kritik ürün sayısı: {len(alpha_critical)} -> {[p.product_id for p in alpha_critical]}")
-    print(f"- tenant_beta kritik ürün sayısı : {len(beta_critical)} -> {[p.product_id for p in beta_critical]}")
+    if args.refresh_quotes:
+        updated = refresh_demo_quote_dates(repository, days_valid=args.days)
+        print(f"Demo teklif geçerlilik tarihleri yenilendi: {updated} satır (+{args.days} gün).")
+    else:
+        seed_database(repository)
+        alpha_critical = repository.list_critical_products("tenant_alpha")
+        beta_critical = repository.list_critical_products("tenant_beta")
+        print(f"Veritabanı hazırlandı: {settings.database_path}")
+        print(f"- tenant_alpha kritik ürün sayısı: {len(alpha_critical)} -> {[p.product_id for p in alpha_critical]}")
+        print(f"- tenant_beta kritik ürün sayısı : {len(beta_critical)} -> {[p.product_id for p in beta_critical]}")

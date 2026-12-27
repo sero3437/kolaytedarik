@@ -18,6 +18,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -258,7 +260,7 @@ def test_contract_discount_tiers_by_order_quantity(qty: int, expected_discount: 
             lead_time_days=5,
             moq=50,
             reliability_score=4.8,
-            valid_until="2027-01-01",
+            valid_until=(datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d"),
         )
     ]
     out = run_contract_agent(state=state, store=store, llm=None)

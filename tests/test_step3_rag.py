@@ -9,6 +9,8 @@
 #   6. Contract Agent: Deterministik çıkarım + Mock LLM ile halüsinasyon engeli
 # ==============================================================================
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from src.agents import ContractExtractionOutput, run_contract_agent
@@ -175,7 +177,7 @@ def test_contract_agent_extracts_cited_clauses_and_blocks_hallucinated_citations
             lead_time_days=5,
             moq=50,
             reliability_score=4.8,
-            valid_until="2027-01-01",
+            valid_until=(datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d"),
         )
     ]
 

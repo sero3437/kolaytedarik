@@ -110,6 +110,11 @@ class ContractClause(BaseModel):
         min_length=1,
         description="Belge adı, sayfa ve madde numarasını içeren zorunlu kaynak referansı",
     )
+    # Sözleşmenin geçerli olduğu ürün kodları (ör. ["PRD-001"] veya tüm ürünler için ["all"])
+    product_scope: list[str] = Field(
+        default_factory=lambda: ["all"],
+        description="Bu maddenin geçerli olduğu ürün kodları listesi veya ['all']",
+    )
 
 
 class CostBreakdown(BaseModel):

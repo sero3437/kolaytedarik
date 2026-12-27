@@ -5,6 +5,8 @@ supplier_id: SUP-A1
 supplier_name: Anadolu Çip Tedarik A.Ş.
 status: active
 effective_year: 2026
+product_scope:
+  - PRD-001
 ---
 
 # Çerçeve Tedarik Sözleşmesi (2026)

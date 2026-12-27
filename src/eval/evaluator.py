@@ -16,7 +16,7 @@
 # ==============================================================================
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -170,7 +170,7 @@ def run_evaluation_suite(
             lead_time_days=5,
             moq=50,
             reliability_score=4.8,
-            valid_until="2027-01-01",
+            valid_until=(datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d"),
         )
     ]
 
@@ -492,7 +492,7 @@ def run_evaluation_suite(
                 currency, lead_time_days, moq, valid_until
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("tenant_alpha", "SUP-A1", "PRD-EVAL-REJ", 120.0, "TRY", 5, 20, "2027-01-01"),
+            ("tenant_alpha", "SUP-A1", "PRD-EVAL-REJ", 120.0, "TRY", 5, 20, (datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d")),
         )
     before_orders = len(repo.list_purchase_orders("tenant_alpha"))
     rej_thread, _ = start_procurement_workflow(
@@ -553,7 +553,7 @@ def run_evaluation_suite(
                 currency, lead_time_days, moq, valid_until
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            ("tenant_alpha", "SUP-EVAL-SLOW", "PRD-EVAL-RETRY", 400.0, "TRY", 15, 10, "2027-01-01"),
+            ("tenant_alpha", "SUP-EVAL-SLOW", "PRD-EVAL-RETRY", 400.0, "TRY", 15, 10, (datetime.now(timezone.utc) + timedelta(days=45)).strftime("%Y-%m-%d")),
         )
         conn.execute(
             """
