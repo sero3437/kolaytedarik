@@ -3,22 +3,22 @@ const ROUTES = {
   "/": {
     id: "page-dashboard",
     title: "Kontrol Merkezi",
-    subtitle: "Kritik stok takibi, 5 ajanlı orkestrasyon ve yetkili onay kapısı",
+    subtitle: "Onayınızı bekleyen siparişler ve güncel stok durumu",
   },
   "/orders": {
     id: "page-orders",
-    title: "Siparişler & Lojistik",
-    subtitle: "HITL onayından geçen resmi PO siparişleri ve teslimat takibi",
+    title: "Siparişler",
+    subtitle: "Onaylanan siparişler ve teslimat takibi",
   },
   "/contracts": {
     id: "page-contracts",
-    title: "Sözleşmeler & RAG Motoru",
-    subtitle: "Aktif/süresi dolmuş sözleşme arşivi ve canlı Hibrit Arama (ChromaDB + BM25)",
+    title: "Sözleşmeler",
+    subtitle: "Tedarikçi sözleşme arşivi ve arama",
   },
   "/eval": {
     id: "page-eval",
-    title: "Güvenlik & Eval Karnesi",
-    subtitle: "Otonom değerlendirme metrikleri ve RBAC rol izin matrisi",
+    title: "Sistem Testleri",
+    subtitle: "Otomatik kalite ölçümleri ve yetki tablosu",
   },
   "/users": {
     id: "page-users",
@@ -26,6 +26,55 @@ const ROUTES = {
     subtitle: "Şirket kullanıcılarını ekleme, rol güncelleme, pasife alma ve şifre sıfırlama",
   },
 };
+
+const ROLE_LABELS_TR = {
+  viewer: "İzleyici",
+  operator: "Operatör",
+  approver: "Onay Yetkilisi",
+  admin: "Yönetici",
+};
+
+function formatMoneyTR(value, currency = "TRY") {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "Bilinmiyor";
+  }
+  const formatted = new Intl.NumberFormat("tr-TR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Number(value));
+  const unit = String(currency || "TRY").toUpperCase() === "TRY" ? "TL" : String(currency).toUpperCase();
+  return `${formatted} ${unit}`;
+}
+
+function humanizeErrorMessage(msg) {
+  const raw = String(msg || "Bir hata oluştu.");
+  if (state.role === "admin") return raw;
+  if (/RBAC|yetkisine sahip değil/i.test(raw)) {
+    return "Bu işlemi yapmak için yetkiniz bulunmuyor.";
+  }
+  if (/Cross-Tenant|şirketine ait/i.test(raw)) {
+    return "Yalnızca kendi şirketinize ait kayıtları görüntüleyebilir veya değiştirebilirsiniz.";
+  }
+  if (/thread_id/i.test(raw)) {
+    return "Bu işlem için zaten aktif bir talep bulunuyor.";
+  }
+  return raw;
+}
+
+function showDecisionFeedback(message, type = "success") {
+  if (!els.decisionFeedback) {
+    showAlert(message, type);
+    return;
+  }
+  els.decisionFeedback.textContent = message;
+  els.decisionFeedback.className = `alert card-feedback ${type}`;
+}
+
+function clearDecisionFeedback() {
+  if (!els.decisionFeedback) return;
+  els.decisionFeedback.textContent = "";
+  els.decisionFeedback.className = "alert card-feedback hidden";
+}
 
 const ROLE_DEFAULT_NAMES = {
   viewer: "Ali İzleyici",
@@ -42,8 +91,11 @@ const state = {
   baseTenantId: null,
   tenantId: "tenant_alpha",
   role: "operator",
-  userName: "Ece Operatör",
+  userName: "",
+  userId: null,
   mustChangePassword: false,
+  decisionInFlight: false,
+  pendingConfirm: null,
   useLiveLlm: false,
   geminiConfigured: false,
   activeThreadId: null,
@@ -77,6 +129,22 @@ const els = {
   demoAccountsGrid: document.getElementById("demoAccountsGrid"),
   liveLlmToggle: document.getElementById("liveLlmToggle"),
   liveLlmLabel: document.getElementById("liveLlmLabel"),
+  liveLlmPill: document.getElementById("liveLlmPill"),
+  decisionFeedback: document.getElementById("decisionFeedback"),
+  myRequestsPanel: document.getElementById("myRequestsPanel"),
+  myRequestsBody: document.getElementById("myRequestsBody"),
+  adminTechDetails: document.getElementById("adminTechDetails"),
+  confirmDecisionModal: document.getElementById("confirmDecisionModal"),
+  confirmModalBackdrop: document.getElementById("confirmModalBackdrop"),
+  confirmModalCloseBtn: document.getElementById("confirmModalCloseBtn"),
+  confirmModalTitle: document.getElementById("confirmModalTitle"),
+  confirmModalSubtitle: document.getElementById("confirmModalSubtitle"),
+  confirmModalSummary: document.getElementById("confirmModalSummary"),
+  confirmCommentLabel: document.getElementById("confirmCommentLabel"),
+  confirmDecisionComment: document.getElementById("confirmDecisionComment"),
+  confirmModalError: document.getElementById("confirmModalError"),
+  confirmCancelBtn: document.getElementById("confirmCancelBtn"),
+  confirmSubmitBtn: document.getElementById("confirmSubmitBtn"),
   themeToggleBtn: document.getElementById("themeToggleBtn"),
   resetDemoBtn: document.getElementById("resetDemoBtn"),
   alertBanner: document.getElementById("alertBanner"),
@@ -168,33 +236,37 @@ function applyTheme(theme) {
 function statusBadgeHtml(status) {
   const map = {
     awaiting_approval: ["Onay Bekliyor", "badge-warning"],
-    interrupted: ["HITL Duraklatıldı", "badge-warning"],
+    interrupted: ["Onay Bekliyor", "badge-warning"],
     completed: ["Tamamlandı", "badge-success"],
     rejected: ["Reddedildi", "badge-danger"],
+    cancelled: ["İptal Edildi", "badge-neutral"],
     failed: ["Durduruldu", "badge-danger"],
-    created: ["Sipariş Açıldı", "badge-success"],
+    created: ["Sipariş Oluşturuldu", "badge-success"],
     delivered: ["Teslim Alındı", "badge-info"],
-    active: ["Aktif", "badge-success"],
+    active: ["Geçerli", "badge-success"],
     expired: ["Süresi Dolmuş", "badge-danger"],
-    selected: ["✓ Ajan Önerisi", "badge-success"],
+    selected: ["✓ Önerilen", "badge-success"],
     alternative: ["Alternatif", "badge-neutral"],
-    over_budget: ["Bütçe Aşımı", "badge-danger"],
-    filtered_out: ["Elendi", "badge-danger"],
+    over_budget: ["Bütçe Dışı", "badge-danger"],
+    filtered_out: ["Uygun Değil", "badge-danger"],
   };
   const [label, cls] = map[status] || [escapeHtml(status), "badge-neutral"];
   return `<span class="badge ${cls}">${label}</span>`;
 }
 
 function updateSidebarIdentity() {
-  els.sidebarUser.textContent = state.userName;
-  els.sidebarTenant.textContent = state.tenantId;
-  els.sidebarRole.textContent = state.role;
+  const roleLabel = ROLE_LABELS_TR[state.role] || state.role;
+  els.sidebarUser.textContent = state.userName || "Bilinmiyor";
+  els.sidebarTenant.textContent = state.role === "admin" ? state.tenantId : (els.statTenantName?.textContent || "Şirket");
+  els.sidebarRole.textContent = roleLabel;
 
   const canDemoSwitch = state.demoMode && state.baseRole === "admin";
   const isAdmin = state.role === "admin";
   els.adminControls.classList.toggle("hidden", !canDemoSwitch);
   els.lockedUserBadge.classList.toggle("hidden", canDemoSwitch);
   els.resetDemoBtn.classList.toggle("hidden", !canDemoSwitch);
+  if (els.liveLlmPill) els.liveLlmPill.classList.toggle("hidden", !isAdmin);
+  if (els.adminTechDetails) els.adminTechDetails.classList.toggle("hidden", !isAdmin);
 
   // Admin'e özel menü öğelerini diğer rollerden gizle
   const evalNav = document.querySelector('.nav-item[data-route="/eval"]');
@@ -208,7 +280,7 @@ function updateSidebarIdentity() {
     const isImpersonating = state.role !== "admin" || state.tenantId !== state.baseTenantId;
     els.returnAdminBtn.classList.toggle("hidden", !isImpersonating);
   } else {
-    els.lockedUserText.textContent = `${state.userName} • ${state.role.toUpperCase()} (Yetki Kilitli)`;
+    els.lockedUserText.textContent = `${state.userName} • ${roleLabel}`;
   }
 }
 
@@ -239,6 +311,7 @@ function applyAuthSession(sessionData) {
   state.tenantId = sessionData.active_tenant_id;
   state.role = sessionData.active_role;
   state.userName = sessionData.active_user_name;
+  state.userId = sessionData.user_id || null;
   state.mustChangePassword = Boolean(sessionData.must_change_password);
   localStorage.setItem("procureai_token", sessionData.token);
   localStorage.setItem("procureai_session", JSON.stringify(sessionData));
@@ -253,6 +326,7 @@ function clearAuthSession() {
   state.token = null;
   state.baseRole = null;
   state.baseTenantId = null;
+  state.userId = null;
   state.mustChangePassword = false;
   localStorage.removeItem("procureai_token");
   localStorage.removeItem("procureai_session");
@@ -546,9 +620,11 @@ async function loadDashboard() {
   els.statPendingCount.textContent = String(pendingCount);
   els.statOrderCount.textContent = String(data.orders.length);
   els.navOrderBadge.textContent = String(data.orders.length);
+  updateSidebarIdentity();
 
   renderProducts(data.products);
   renderOrders(data.orders);
+  renderMyRequests();
   renderSessionPills();
   renderActiveSession();
 }
@@ -558,28 +634,47 @@ function renderProducts(products) {
     els.productsBody.innerHTML = `<tr><td colspan="5" class="muted">Kayıtlı ürün yok.</td></tr>`;
     return;
   }
+  const canStart = state.role !== "viewer";
+  const isAdmin = state.role === "admin";
   els.productsBody.innerHTML = products
     .map((p) => {
       const stockBadge = p.is_critical
-        ? `<span class="badge badge-danger">${p.current_stock} / ${p.reorder_point} KRİTİK</span>`
-        : `<span class="badge badge-success">${p.current_stock} / ${p.reorder_point} Sağlıklı</span>`;
-      const budgetText = p.unit_budget_limit ? `${escapeHtml(p.unit_budget_limit)} TRY` : "Limitsiz";
+        ? `<span class="badge badge-danger">${escapeHtml(p.current_stock)} / ${escapeHtml(p.reorder_point)} Kritik</span>`
+        : `<span class="badge badge-success">${escapeHtml(p.current_stock)} / ${escapeHtml(p.reorder_point)} Yeterli</span>`;
+      const budgetText = p.unit_budget_limit ? formatMoneyTR(p.unit_budget_limit, "TRY") : "Belirtilmedi";
+      const productCell = isAdmin
+        ? `<strong>${escapeHtml(p.name)}</strong><br/><span class="muted">${escapeHtml(p.product_id)} • ${escapeHtml(p.sku)}</span>`
+        : `<strong>${escapeHtml(p.name)}</strong>`;
+
+      let actionCell;
+      if (!canStart) {
+        actionCell = `<span class="muted" style="font-size:12px;">Yalnızca görüntüleme</span>`;
+      } else {
+        const parts = [];
+        if (p.has_pending_request) {
+          parts.push(`<span class="badge badge-warning">Onay bekliyor</span>`);
+        } else if (Number(p.open_order_quantity || 0) > 0) {
+          parts.push(`<span class="badge badge-info">Sipariş yolda</span>`);
+        } else {
+          parts.push(
+            `<button class="btn btn-primary btn-sm start-btn" data-product="${escapeHtml(p.product_id)}">Teklif İste</button>`
+          );
+        }
+        // "-50 Stok Düş" yalnızca DEMO_MODE=true iken görünür
+        if (state.demoMode) {
+          parts.push(
+            `<button class="btn btn-secondary btn-sm consume-btn" data-product="${escapeHtml(p.product_id)}" title="Deneme amaçlı stok azaltma (-50 adet)">-50 Stok Düş</button>`
+          );
+        }
+        actionCell = `<div class="action-row">${parts.join("")}</div>`;
+      }
       return `
         <tr>
-          <td><strong>${escapeHtml(p.product_id)}</strong> — ${escapeHtml(p.name)}<br/><span class="muted">${escapeHtml(p.sku)}</span></td>
+          <td>${productCell}</td>
           <td>${stockBadge}</td>
           <td>${escapeHtml(p.target_stock)} ${escapeHtml(p.unit)}</td>
           <td>${budgetText}</td>
-          <td>
-            <div class="action-row">
-              <button class="btn btn-primary btn-sm start-btn" data-product="${escapeHtml(p.product_id)}">
-                Ajanları Başlat
-              </button>
-              <button class="btn btn-secondary btn-sm consume-btn" data-product="${escapeHtml(p.product_id)}" title="Canlı stok tüketim simülasyonu (-50 adet)">
-                -50 Tüket
-              </button>
-            </div>
-          </td>
+          <td>${actionCell}</td>
         </tr>
       `;
     })
@@ -593,12 +688,78 @@ function renderProducts(products) {
   });
 }
 
+function renderMyRequests() {
+  if (!els.myRequestsPanel || !els.myRequestsBody) return;
+  const isApproverOrAdmin = state.role === "approver" || state.role === "admin";
+  const rows = isApproverOrAdmin
+    ? state.sessions.filter((s) => s.status === "failed" || s.is_mine || s.status === "rejected" || s.status === "cancelled")
+    : state.sessions.filter((s) => s.is_mine);
+
+  if (!rows.length || state.role === "viewer") {
+    els.myRequestsPanel.classList.add("hidden");
+    return;
+  }
+  const titleEl = document.getElementById("myRequestsTitle");
+  const subEl = document.getElementById("myRequestsSubtitle");
+  if (titleEl && subEl) {
+    titleEl.textContent = isApproverOrAdmin ? "Sonuçlanan ve Durdurulan Talepler" : "Başlattığım Talepler";
+    subEl.textContent = isApproverOrAdmin
+      ? "Reddedilen, iptal edilen ve teklif alınamayan taleplerin nedenleri"
+      : "Başlattığınız satın alma taleplerinin güncel durumu ve nedenleri";
+  }
+
+  els.myRequestsPanel.classList.remove("hidden");
+  els.myRequestsBody.innerHTML = `
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ürün</th>
+            <th>Tedarikçi</th>
+            <th>Tutar</th>
+            <th>Durum</th>
+            <th>Açıklama / Neden</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map((s) => {
+              const rec = s.recommendation;
+              const sup = rec?.selected_supplier_name || "—";
+              const total = rec?.cost_breakdown
+                ? formatMoneyTR(rec.cost_breakdown.grand_total, rec.cost_breakdown.currency)
+                : "—";
+              const detailText =
+                s.status === "failed"
+                  ? s.failure_reason || (s.errors || []).find((e) => !String(e).startsWith("Eskalasyon:")) || "Uygun tedarikçi teklifi bulunamadı."
+                  : s.status === "rejected"
+                  ? s.approval?.comment || "Yetkili tarafından reddedildi."
+                  : s.status === "cancelled"
+                  ? "Teklif bilgileri güncelliğini yitirdiği için iptal edildi."
+                  : s.status === "awaiting_approval"
+                  ? "Yetkili onayı bekleniyor."
+                  : "Tamamlandı.";
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(s.product_name || "Bilinmiyor")}</strong></td>
+                  <td>${escapeHtml(sup)}</td>
+                  <td>${escapeHtml(total)}</td>
+                  <td>${statusBadgeHtml(s.status)}</td>
+                  <td class="${s.status === "failed" ? "" : "muted"}" style="${s.status === "failed" ? "color:var(--danger);" : ""}">${escapeHtml(detailText)}</td>
+                </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
 function renderOrders(orders) {
   const totalSpend = orders.reduce((acc, o) => acc + Number(o.grand_total || 0), 0);
   const uniqueSuppliers = new Set(orders.map((o) => o.supplier_id)).size;
 
   els.ordersTotalCount.textContent = String(orders.length);
-  els.ordersTotalSpend.textContent = `${totalSpend.toFixed(2)} TRY`;
+  els.ordersTotalSpend.textContent = formatMoneyTR(totalSpend, "TRY");
   els.ordersSupplierCount.textContent = String(uniqueSuppliers);
 
   if (!orders.length) {
@@ -667,128 +828,193 @@ function renderSessionPills() {
   });
 }
 
+function buildTradeoffHtml(rec, inv) {
+  const compared = (rec.compared_suppliers || []).filter(
+    (c) => (c.status === "selected" || c.status === "alternative") && c.grand_total !== null && c.grand_total !== undefined
+  );
+  if (compared.length < 2) return "";
+  const currency = rec.cost_breakdown?.currency || "TRY";
+  const cheapest = [...compared].sort((a, b) => Number(a.grand_total) - Number(b.grand_total))[0];
+  const fastest = [...compared].sort((a, b) => Number(a.lead_time_days) - Number(b.lead_time_days))[0];
+  if (cheapest.supplier_id === fastest.supplier_id) return "";
+
+  const daysOut = inv?.days_until_stockout;
+  const stockNote = (days) => {
+    if (daysOut === null || daysOut === undefined) return "stok süresi bilinmiyor";
+    return Number(days) > Number(daysOut) ? "stok bitebilir" : "stok yetişir";
+  };
+  const diff = Number(fastest.grand_total) - Number(cheapest.grand_total);
+  const diffText = diff > 0 ? ` (+${formatMoneyTR(diff, currency)})` : "";
+
+  return `
+    <div class="tradeoff-row">
+      <div class="tradeoff-pill ${cheapest.supplier_id === rec.selected_supplier_id ? "recommended" : ""}">
+        <strong>Ucuz Seçenek:</strong> ${escapeHtml(cheapest.supplier_name)} — ${escapeHtml(cheapest.lead_time_days)} günde gelir, ${stockNote(cheapest.lead_time_days)} (${escapeHtml(formatMoneyTR(cheapest.grand_total, currency))})
+      </div>
+      <div class="tradeoff-pill ${fastest.supplier_id === rec.selected_supplier_id ? "recommended" : ""}">
+        <strong>Hızlı Seçenek:</strong> ${escapeHtml(fastest.supplier_name)} — ${escapeHtml(fastest.lead_time_days)} günde gelir, ${stockNote(fastest.lead_time_days)}${escapeHtml(diffText)}
+      </div>
+    </div>`;
+}
+
+function openConfirmDecisionModal(session, decision) {
+  if (!session || !session.recommendation) return;
+  const rec = session.recommendation;
+  const cost = rec.cost_breakdown;
+  const isApprove = decision === "approved";
+  state.pendingConfirm = { threadId: session.thread_id, decision, session };
+
+  els.confirmModalTitle.textContent = isApprove ? "Siparişi Onayla" : "Siparişi Reddet";
+  els.confirmModalSubtitle.textContent = isApprove
+    ? "Onayladığınızda resmi sipariş kaydı oluşturulacaktır."
+    : "Reddetme için kısa bir gerekçe yazmanız zorunludur.";
+  els.confirmModalSummary.innerHTML = `
+    <div><strong>Ürün:</strong> ${escapeHtml(session.product_name || "Bilinmiyor")} (${rec.quantity ?? "Bilinmiyor"} adet)</div>
+    <div><strong>Tedarikçi:</strong> ${escapeHtml(rec.selected_supplier_name || "Bilinmiyor")}</div>
+    <div><strong>Teslim Süresi:</strong> ${rec.expected_delivery_days !== null && rec.expected_delivery_days !== undefined ? `${escapeHtml(rec.expected_delivery_days)} gün` : "Bilinmiyor"}</div>
+    <div><strong>Toplam Tutar (KDV dahil):</strong> ${escapeHtml(cost ? formatMoneyTR(cost.grand_total, cost.currency) : "Bilinmiyor")}</div>
+  `;
+  els.confirmCommentLabel.textContent = isApprove ? "Not (isteğe bağlı)" : "Reddetme Gerekçesi (zorunlu)";
+  els.confirmDecisionComment.value = "";
+  els.confirmDecisionComment.placeholder = isApprove
+    ? "İsteğe bağlı kısa bir not..."
+    : "Örn. Bu hafta bütçe donduruldu.";
+  els.confirmModalError.classList.add("hidden");
+  els.confirmModalError.textContent = "";
+  els.confirmSubmitBtn.textContent = isApprove ? "Evet, Onayla" : "Evet, Reddet";
+  els.confirmSubmitBtn.className = `btn ${isApprove ? "btn-success" : "btn-danger"}`;
+  els.confirmSubmitBtn.disabled = false;
+  els.confirmCancelBtn.disabled = false;
+  els.confirmDecisionModal.classList.remove("hidden");
+}
+
+function closeConfirmDecisionModal() {
+  if (state.decisionInFlight) return;
+  state.pendingConfirm = null;
+  els.confirmDecisionModal.classList.add("hidden");
+}
+
 function renderActiveSession() {
-  const session = state.sessions.find((s) => s.thread_id === state.activeThreadId);
-  if (!session) {
+  const pendingSessions = state.sessions.filter((s) => s.status === "awaiting_approval");
+  const canApproveRole = state.role === "approver" || state.role === "admin";
+  const canSelfApproveDemo = state.demoMode && state.baseRole === "admin";
+
+  if (!pendingSessions.length) {
     els.hitlStatusBadge.className = "badge badge-neutral";
-    els.hitlStatusBadge.textContent = "Oturum Yok";
+    els.hitlStatusBadge.textContent = "Bekleyen Yok";
     els.hitlContainer.className = "empty-state";
-    els.hitlContainer.innerHTML =
-      'Yukarıdaki tablodan bir ürün için <strong>"Ajanları Başlat"</strong> butonuna bastığınızda tedarikçi teklifi, sözleşme indirimi ve KDV dökümü burada onayınıza sunulur.';
-    els.traceSummaryBox.classList.add("hidden");
-    els.spansContainer.className = "spans-list empty-state";
-    els.spansContainer.textContent = "Henüz seçili bir çalışma izi (trace) yok.";
-    els.auditList.innerHTML = `<li class="muted">Süreç başlatıldığında ajan logları burada görünür.</li>`;
-    return;
+    els.hitlContainer.textContent = "Şu anda onayınızı bekleyen sipariş yok.";
+  } else {
+    els.hitlStatusBadge.className = "badge badge-warning";
+    els.hitlStatusBadge.textContent = `${pendingSessions.length} Talep Bekliyor`;
+    els.hitlContainer.className = "";
+    els.hitlContainer.innerHTML = pendingSessions
+      .map((s) => {
+        const rec = s.recommendation;
+        const inv = s.inventory_analysis;
+        const cost = rec?.cost_breakdown;
+        const productName = s.product_name || inv?.product_name || "Bilinmiyor";
+        const qtyText = rec?.quantity !== undefined && rec?.quantity !== null ? `${escapeHtml(rec.quantity)} adet` : "Bilinmiyor";
+        const stockDays = inv?.days_until_stockout;
+        const stockText = inv
+          ? `${escapeHtml(inv.current_stock)} adet kaldı${stockDays !== null && stockDays !== undefined ? `, ~${String(stockDays).replace(".", ",")} günde bitecek` : " (tükenme süresi: Bilinmiyor)"}`
+          : "Bilinmiyor";
+        const supplierText = rec?.selected_supplier_name
+          ? `${escapeHtml(rec.selected_supplier_name)}${rec.expected_delivery_days ? ` (${escapeHtml(rec.expected_delivery_days)} günde teslim)` : ""}`
+          : "Bilinmiyor";
+        const totalText = cost ? formatMoneyTR(cost.grand_total, cost.currency) : "Bilinmiyor";
+        const savingText = cost
+          ? Number(cost.discount_amount || 0) > 0
+            ? `${formatMoneyTR(cost.discount_amount, cost.currency)} tasarruf (%${String(cost.discount_rate).replace(".", ",")} sözleşme indirimi)`
+            : "Ek indirim yok"
+          : "Bilinmiyor";
+        const rejectImpact =
+          stockDays !== null && stockDays !== undefined
+            ? `Sipariş açılmaz; ürün yaklaşık ${String(stockDays).replace(".", ",")} gün içinde tükenme riski taşır.`
+            : "Sipariş açılmaz; stok durumu takip edilmelidir.";
+
+        const isOwnBlocked = s.is_mine && !canSelfApproveDemo;
+        const showButtons = canApproveRole && !isOwnBlocked && rec;
+        const actionsHtml = showButtons
+          ? `<div style="display:flex; gap:10px; flex-wrap:wrap;">
+               <button class="btn btn-success card-approve-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${state.decisionInFlight ? "disabled" : ""}>Onayla</button>
+               <button class="btn btn-danger card-reject-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${state.decisionInFlight ? "disabled" : ""}>Reddet</button>
+             </div>`
+          : `<span class="muted" style="font-size:12.5px;">${
+              canApproveRole && isOwnBlocked
+                ? "Bu talebi siz başlattığınız için başka bir yetkili onaylamalıdır."
+                : "Onay yetkisi yalnızca Onay Yetkilisi ve Yönetici rollerindedir."
+            }</span>`;
+
+        return `
+          <article class="approval-hero-card" data-thread="${escapeHtml(s.thread_id)}">
+            <div class="approval-card-head">
+              <div>
+                <h3 class="approval-product-title">${escapeHtml(productName)}</h3>
+                <div class="muted" style="font-size:12.5px;">${escapeHtml(s.is_mine ? "Başlattığınız talep onay bekliyor" : "Onayınızı bekleyen satın alma talebi")}</div>
+              </div>
+              <span class="badge badge-warning">Onay Bekliyor</span>
+            </div>
+
+            <div class="approval-facts-grid">
+              <div class="approval-fact">
+                <span class="approval-fact-label">Ne alınıyor?</span>
+                <span class="approval-fact-value">${qtyText}</span>
+              </div>
+              <div class="approval-fact">
+                <span class="approval-fact-label">Neden alınıyor?</span>
+                <span class="approval-fact-value risk">${stockText}</span>
+              </div>
+              <div class="approval-fact">
+                <span class="approval-fact-label">Kimden alınıyor?</span>
+                <span class="approval-fact-value">${supplierText}</span>
+              </div>
+              <div class="approval-fact">
+                <span class="approval-fact-label">Toplam tutar (KDV dahil)</span>
+                <span class="approval-fact-value accent">${escapeHtml(totalText)}</span>
+              </div>
+              <div class="approval-fact">
+                <span class="approval-fact-label">Tasarruf</span>
+                <span class="approval-fact-value saving">${escapeHtml(savingText)}</span>
+              </div>
+              <div class="approval-fact">
+                <span class="approval-fact-label">Reddedilirse ne olur?</span>
+                <span class="approval-fact-value">${escapeHtml(rejectImpact)}</span>
+              </div>
+            </div>
+
+            ${rec ? buildTradeoffHtml(rec, inv) : ""}
+
+            <div class="approval-actions-bar">
+              <span class="muted" style="font-size:12.5px;">${rec ? escapeHtml(rec.justification) : "Teklif özeti bulunmuyor."}</span>
+              ${actionsHtml}
+            </div>
+          </article>`;
+      })
+      .join("");
+
+    els.hitlContainer.querySelectorAll(".card-approve-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sess = pendingSessions.find((x) => x.thread_id === btn.dataset.thread);
+        openConfirmDecisionModal(sess, "approved");
+      });
+    });
+    els.hitlContainer.querySelectorAll(".card-reject-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sess = pendingSessions.find((x) => x.thread_id === btn.dataset.thread);
+        openConfirmDecisionModal(sess, "rejected");
+      });
+    });
   }
 
-  els.hitlStatusBadge.outerHTML = statusBadgeHtml(session.status).replace(
-    "<span",
-    '<span id="hitlStatusBadge"'
-  );
-  els.hitlStatusBadge = document.getElementById("hitlStatusBadge");
-
-  const rec = session.recommendation;
-  if (!rec) {
-    els.hitlContainer.className = "empty-state";
-    const errHtml = (session.errors || []).map((e) => escapeHtml(e)).join("<br/>") || "Öneri üretilemedi.";
-    els.hitlContainer.innerHTML = `<strong>Durum:</strong> ${escapeHtml(session.status)}<br/>${errHtml}`;
-  } else {
-    const cost = rec.cost_breakdown;
-    const citationsHtml = (rec.applied_contract_citations || []).length
-      ? rec.applied_contract_citations
-          .map((c) => `<span class="citation-chip">${escapeHtml(c)}</span>`)
-          .join("")
-      : `<span class="muted">Sözleşme indirimi yok</span>`;
-    const risksHtml = (rec.risk_notes || []).length
-      ? `<div style="margin-top:8px; color: var(--warning); font-size:12px;">⚠ ${rec.risk_notes.map((r) => escapeHtml(r)).join(" ")}</div>`
-      : "";
-
-    const actionHtml =
-      session.status === "awaiting_approval"
-        ? `
-        <div class="hitl-actions">
-          <textarea id="approvalComment" rows="2" placeholder="Yetkili notu ekleyin (opsiyonel)..."></textarea>
-          <div class="hitl-buttons">
-            <button id="approveBtn" class="btn btn-success" type="button">Onayla &amp; Sipariş Kes</button>
-            <button id="rejectBtn" class="btn btn-danger" type="button">Reddet</button>
-          </div>
-        </div>
-      `
-        : `<div class="muted" style="margin-top:10px; font-size:13px;">
-             Karar: <strong>${escapeHtml(session.approval?.status || session.status)}</strong>
-             ${session.approval?.approver_name ? `(${escapeHtml(session.approval.approver_name)})` : ""}
-             ${session.logistics_order ? ` • Sipariş: <strong>${escapeHtml(session.logistics_order.order_id)}</strong>` : ""}
-           </div>`;
-
-    const comparedList = rec.compared_suppliers || [];
-    const comparisonHtml = comparedList.length
-      ? `
-      <div class="hitl-box" style="margin-top:12px;">
-        <h4>Ajanların Yarıştırdığı Tüm Adaylar (Neden Bu Seçildi?)</h4>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Tedarikçi</th>
-                <th>Genel Toplam</th>
-                <th>Teslim / Puan</th>
-                <th>Karar</th>
-                <th>Ajan Gerekçesi</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${comparedList
-                .map(
-                  (c) => `
-                  <tr>
-                    <td><strong>${escapeHtml(c.supplier_name)}</strong><br/><span class="muted">${escapeHtml(c.supplier_id)}</span></td>
-                    <td>${c.grand_total !== null && c.grand_total !== undefined ? `<strong>${escapeHtml(c.grand_total)} ${escapeHtml(cost.currency)}</strong>` : '<span class="muted">—</span>'}</td>
-                    <td>${escapeHtml(c.lead_time_days)} gün • ${escapeHtml(c.reliability_score)}/5</td>
-                    <td>${statusBadgeHtml(c.status)}</td>
-                    <td class="muted">${escapeHtml(c.reason)}</td>
-                  </tr>
-                `
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `
-      : "";
-
-    els.hitlContainer.className = "";
-    els.hitlContainer.innerHTML = `
-      <div class="hitl-grid">
-        <div class="hitl-box">
-          <h4>Tedarikçi &amp; Gerekçe</h4>
-          <div><strong>${escapeHtml(rec.selected_supplier_name)}</strong> (${escapeHtml(rec.selected_supplier_id)})</div>
-          <div class="muted" style="font-size:12px; margin:4px 0;">Miktar: ${escapeHtml(rec.quantity)} adet • Teslim: ${escapeHtml(rec.expected_delivery_days)} gün</div>
-          <p style="font-size:13px; margin:6px 0 0;">${escapeHtml(rec.justification)}</p>
-          ${risksHtml}
-        </div>
-        <div class="hitl-box">
-          <h4>Maliyet Dökümü (Python Aracı)</h4>
-          <div class="cost-line"><span>Ara Toplam</span><span>${escapeHtml(cost.subtotal)} ${escapeHtml(cost.currency)}</span></div>
-          <div class="cost-line"><span>Sözleşme İndirimi (%${escapeHtml(cost.discount_rate)})</span><span>-${escapeHtml(cost.discount_amount)} ${escapeHtml(cost.currency)}</span></div>
-          <div class="cost-line"><span>Net Tutar</span><span>${escapeHtml(cost.net_total)} ${escapeHtml(cost.currency)}</span></div>
-          <div class="cost-line"><span>KDV (%${escapeHtml(cost.tax_rate)})</span><span>${escapeHtml(cost.tax_amount)} ${escapeHtml(cost.currency)}</span></div>
-          <div class="cost-line cost-total"><span>GENEL TOPLAM</span><span>${escapeHtml(cost.grand_total)} ${escapeHtml(cost.currency)}</span></div>
-        </div>
-      </div>
-      <div class="hitl-box">
-        <h4>RAG Sözleşme Kaynakları (Citations)</h4>
-        <div>${citationsHtml}</div>
-      </div>
-      ${comparisonHtml}
-      ${actionHtml}
-    `;
-
-    const approveBtn = document.getElementById("approveBtn");
-    const rejectBtn = document.getElementById("rejectBtn");
-    if (approveBtn) approveBtn.addEventListener("click", () => sendDecision("approved"));
-    if (rejectBtn) rejectBtn.addEventListener("click", () => sendDecision("rejected"));
+  // Admin Teknik Detaylar (varsayılanı kapalı <details> içinde)
+  const session = state.sessions.find((s) => s.thread_id === state.activeThreadId) || state.sessions[0];
+  if (!session || state.role !== "admin") {
+    els.traceSummaryBox.classList.add("hidden");
+    els.spansContainer.className = "spans-list empty-state";
+    els.spansContainer.textContent = "Henüz seçili bir çalışma kaydı yok.";
+    els.auditList.innerHTML = `<li class="muted">Talep başlatıldığında teknik adımlar burada görünür.</li>`;
+    return;
   }
 
   const summary = session.trace_summary;
@@ -1075,37 +1301,58 @@ async function startWorkflow(productId) {
       }),
     });
     state.activeThreadId = result.thread_id;
-    showAlert(
-      `${productId} için ajanlar çalıştı (Durum: ${result.status}).`,
-      result.status === "awaiting_approval" ? "warning" : "success"
-    );
+    const productLabel = result.inventory_analysis?.product_name || "Seçili ürün";
+    if (result.status === "failed") {
+      const reason =
+        result.failure_reason ||
+        (result.errors || []).find((e) => !String(e).startsWith("Eskalasyon:")) ||
+        "Uygun tedarikçi teklifi bulunamadı.";
+      showDecisionFeedback(`${productLabel} için talep oluşturulamadı: ${reason}`, "error");
+    } else if (result.status === "awaiting_approval") {
+      showDecisionFeedback(`${productLabel} için satın alma talebi oluşturuldu (Onay Bekliyor).`, "warning");
+    } else {
+      showDecisionFeedback(`${productLabel} için işlem tamamlandı; yeni sipariş gerekmedi.`, "success");
+    }
     await loadDashboard();
   } catch (err) {
     showAlert(err.message, "error");
   }
 }
 
-async function sendDecision(decision) {
-  clearAlert();
-  const commentEl = document.getElementById("approvalComment");
-  const comment = commentEl ? commentEl.value.trim() || null : null;
+async function sendDecision(threadId, decision, comment) {
+  if (state.decisionInFlight) return;
+  clearDecisionFeedback();
+  state.decisionInFlight = true;
+  if (els.confirmSubmitBtn) {
+    els.confirmSubmitBtn.disabled = true;
+    els.confirmSubmitBtn.textContent = "İşleniyor...";
+  }
+  if (els.confirmCancelBtn) els.confirmCancelBtn.disabled = true;
+  els.hitlContainer.querySelectorAll("button").forEach((b) => { b.disabled = true; });
   try {
-    const result = await apiRequest(`/api/workflows/${state.activeThreadId}/decision`, {
+    const result = await apiRequest(`/api/workflows/${threadId}/decision`, {
       method: "POST",
       body: JSON.stringify({
         decision,
-        comment,
+        comment: comment || null,
       }),
     });
-    showAlert(
+    state.decisionInFlight = false;
+    closeConfirmDecisionModal();
+    showDecisionFeedback(
       decision === "approved"
-        ? `Onaylandı! Resmi sipariş: ${result.logistics_order?.order_id || ""}`
-        : "Sipariş yetkili tarafından reddedildi; veritabanına kayıt yapılmadı.",
+        ? `Sipariş onaylandı ve oluşturuldu (${result.logistics_order?.order_id || "—"}). Tedarikçiye henüz iletilmedi.`
+        : "Talep reddedildi; sipariş oluşturulmadı.",
       decision === "approved" ? "success" : "warning"
     );
     await loadDashboard();
   } catch (err) {
-    showAlert(err.message, "error");
+    state.decisionInFlight = false;
+    closeConfirmDecisionModal();
+    showDecisionFeedback(humanizeErrorMessage(err.message), "error");
+    await loadDashboard().catch(() => {});
+  } finally {
+    state.decisionInFlight = false;
   }
 }
 
@@ -1191,6 +1438,23 @@ els.modalDownloadBtn.addEventListener("click", () => {
   }
 });
 
+if (els.confirmModalCloseBtn) els.confirmModalCloseBtn.addEventListener("click", closeConfirmDecisionModal);
+if (els.confirmModalBackdrop) els.confirmModalBackdrop.addEventListener("click", closeConfirmDecisionModal);
+if (els.confirmCancelBtn) els.confirmCancelBtn.addEventListener("click", closeConfirmDecisionModal);
+if (els.confirmSubmitBtn) {
+  els.confirmSubmitBtn.addEventListener("click", () => {
+    if (!state.pendingConfirm) return;
+    const { threadId, decision } = state.pendingConfirm;
+    const comment = (els.confirmDecisionComment.value || "").trim();
+    if (decision === "rejected" && !comment) {
+      els.confirmModalError.textContent = "Siparişi reddetmek için lütfen kısa bir gerekçe yazın.";
+      els.confirmModalError.classList.remove("hidden");
+      return;
+    }
+    sendDecision(threadId, decision, comment);
+  });
+}
+
 els.modalCloseBtn.addEventListener("click", closeContractModal);
 els.modalBackdrop.addEventListener("click", closeContractModal);
 els.poModalCloseBtn.addEventListener("click", closePoModal);
@@ -1256,7 +1520,8 @@ if (els.forcePasswordForm) {
         body: JSON.stringify({ current_password: curPw, new_password: newPw }),
       });
       els.forcePasswordForm.reset();
-      state.mustChangePassword = false;
+      state.userId = null;
+  state.mustChangePassword = false;
       const saved = JSON.parse(localStorage.getItem("procureai_session") || "{}");
       saved.must_change_password = false;
       localStorage.setItem("procureai_session", JSON.stringify(saved));

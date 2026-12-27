@@ -148,6 +148,15 @@ def _serialize_state(
     spans = [s.model_dump() for s in tracer.get_spans(thread_id=thread_id)]
     summary = tracer.get_trace_summary(thread_id=thread_id).model_dump()
 
+    errors_list = list(state.get("errors", []))
+    failure_reason = None
+    if state["status"] == "failed":
+        # Genel 'Eskalasyon:' mesajı yerine ilk gerçek sade Türkçe nedeni öne çıkar
+        specific = [e for e in errors_list if not e.startswith("Eskalasyon:")]
+        failure_reason = specific[-1] if specific else (
+            errors_list[-1] if errors_list else "Uygun tedarikçi teklifi oluşturulamadı."
+        )
+
     return {
         "thread_id": thread_id,
         "tenant_id": state["tenant_id"],
@@ -160,8 +169,9 @@ def _serialize_state(
         "recommendation": rec.model_dump() if rec is not None else None,
         "approval": app_dec.model_dump() if app_dec is not None else None,
         "logistics_order": order.model_dump() if order is not None else None,
+        "failure_reason": failure_reason,
         "audit_log": list(state.get("audit_log", [])),
-        "errors": list(state.get("errors", [])),
+        "errors": errors_list,
         "spans": spans,
         "trace_summary": summary,
     }
@@ -818,23 +828,42 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         products = runtime.repo.list_products(tenant_id)
+        all_sessions = runtime.repo.list_workflow_sessions(tenant_id)
+        pending_product_ids = {
+            s["product_id"]
+            for s in all_sessions
+            if s.get("status") in ("starting", "awaiting_approval")
+        }
         product_rows = [
             {
                 **p.model_dump(),
                 "is_critical": p.current_stock <= p.reorder_point,
+                "has_pending_request": p.product_id in pending_product_ids,
+                "open_order_quantity": runtime.repo.get_open_order_quantity(tenant_id, p.product_id),
             }
             for p in products
         ]
         orders = [o.model_dump() for o in runtime.repo.list_purchase_orders(tenant_id)]
         # Kalıcı SQLite workflow_sessions tablosundan oku (restart sonrası bekleyen onaylar korunur);
         # admin dışı rollerde teknik trace (spans, trace_summary) gizlenir.
+        current_session = runtime.get_valid_session(authorization)
+        product_name_map = {p.product_id: p.name for p in products}
         tenant_sessions = []
-        for s in runtime.repo.list_workflow_sessions(tenant_id):
+        for s in all_sessions:
+            enriched = dict(s)
+            enriched["product_name"] = product_name_map.get(s["product_id"], "Bilinmiyor")
+            enriched["is_mine"] = (s.get("initiated_by_user_id") == current_session["user_id"])
+            if not enriched.get("failure_reason") and enriched.get("status") == "failed":
+                errs = list(enriched.get("errors") or [])
+                specific = [e for e in errs if not str(e).startswith("Eskalasyon:")]
+                enriched["failure_reason"] = specific[-1] if specific else (
+                    errs[-1] if errs else "Uygun tedarikçi teklifi oluşturulamadı."
+                )
             if ctx.role == "admin":
-                tenant_sessions.append(s)
+                tenant_sessions.append(enriched)
             else:
                 tenant_sessions.append(
-                    {k: v for k, v in s.items() if k not in ("spans", "trace_summary")}
+                    {k: v for k, v in enriched.items() if k not in ("spans", "trace_summary")}
                 )
 
         return {
@@ -875,7 +904,10 @@ def create_app(
                     mode=mode,
                 )
             except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                raise HTTPException(
+                    status_code=409,
+                    detail="Bu ürün için zaten onay bekleyen bir sipariş talebi var. Önce onu onaylayın veya reddedin.",
+                ) from exc
 
             try:
                 graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
@@ -967,7 +999,7 @@ def create_app(
                         f"şirketine ait; '{ctx.tenant_id}' yetkilisi onay/red veremez!"
                     )
 
-                # Görevler Ayrılığı (Separation of Duties): Başlatan kişi kendi sürecini onaylayamaz!
+                # Görevler Ayrılığı: Başlatan kişi kendi sürecini onaylayamaz!
                 # Yalnızca DEMO_MODE=true iken tek-admin demo akışı için istisna tanınır.
                 if (
                     existing is not None
@@ -975,7 +1007,14 @@ def create_app(
                     and not (runtime.demo_mode and session["base_role"] == "admin")
                 ):
                     raise PermissionError(
-                        "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız satın alma sürecini onaylayamazsınız!"
+                        "Bu talebi siz başlattığınız için onaylayamazsınız. Farklı bir yetkili karar vermelidir."
+                    )
+
+                # Reddetme işlemi için kısa yazılı gerekçe sunucuda zorunludur (Kural 3A.4)
+                if payload.decision == "rejected" and not (payload.comment and payload.comment.strip()):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Siparişi reddetmek için lütfen kısa bir gerekçe yazın.",
                     )
 
                 # Kurtarma Kontrolü: Sipariş DB'ye zaten yazılmış ama workflow_sessions
@@ -1205,7 +1244,10 @@ def create_app(
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
             except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                raise HTTPException(
+                    status_code=409,
+                    detail="Bu ürün için zaten onay bekleyen bir sipariş talebi var. Önce onu onaylayın veya reddedin.",
+                ) from exc
 
             mode = existing.get("mode", "offline") if existing else "offline"
             serialized = _serialize_state(
@@ -1448,7 +1490,12 @@ def create_app(
         payload: ConsumeStockRequest,
         authorization: Optional[str] = Header(default=None),
     ) -> dict:
-        """Canlı sunumda stok düşürme simülasyonu yaparak ürünü kritik eşiğe indirir."""
+        """Yalnızca DEMO_MODE=true iken canlı sunumda stok düşürme simülasyonu yapar."""
+        if not runtime.demo_mode:
+            raise HTTPException(
+                status_code=403,
+                detail="Stok düşürme denemesi yalnızca demo modunda kullanılabilir.",
+            )
         runtime.get_tenant_or_404(tenant_id)
 
         try:
@@ -1625,7 +1672,7 @@ def create_app(
                 and not (runtime.demo_mode and session["base_role"] == "admin")
             ):
                 raise PermissionError(
-                    "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız siparişin mal kabulünü yapamazsınız!"
+                    "Bu siparişin talebini siz başlattığınız için teslim alma işlemini yapamazsınız."
                 )
             updated_order = runtime.repo.receive_purchase_order(
                 tenant_id=tenant_id,

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ProcureAI SaaS — Otonom Çok Kiracılı Satın Alma Platformu</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <title>ProcureAI — Satın Alma Yönetimi</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <div class="app-shell">
@@ -14,7 +14,7 @@
         <div class="brand-logo">P</div>
         <div>
           <div class="brand-name">ProcureAI</div>
-          <div class="brand-tag">Enterprise B2B SaaS</div>
+          <div class="brand-tag">Satın Alma Yönetimi</div>
         </div>
       </div>
 
@@ -25,16 +25,16 @@
         </a>
         <a href="/orders" class="nav-item" data-route="/orders">
           <span class="nav-icon">▤</span>
-          <span>Siparişler &amp; Lojistik</span>
+          <span>Siparişler</span>
           <span id="navOrderBadge" class="nav-pill">0</span>
         </a>
         <a href="/contracts" class="nav-item" data-route="/contracts">
           <span class="nav-icon">§</span>
-          <span>Sözleşmeler &amp; RAG</span>
+          <span>Sözleşmeler</span>
         </a>
         <a href="/eval" class="nav-item" data-route="/eval">
           <span class="nav-icon">✓</span>
-          <span>Güvenlik &amp; Eval</span>
+          <span>Sistem Testleri</span>
         </a>
         <a href="/users" class="nav-item" data-route="/users">
           <span class="nav-icon">◎</span>
@@ -44,11 +44,11 @@
 
       <div class="sidebar-footer">
         <div class="identity-card">
-          <div class="identity-label">Aktif Kimlik (TenantContext)</div>
-          <div id="sidebarUser" class="identity-user">Ece Operatör</div>
+          <div class="identity-label">Aktif Hesap</div>
+          <div id="sidebarUser" class="identity-user">—</div>
           <div class="identity-meta">
-            <span id="sidebarTenant" class="badge badge-info">tenant_alpha</span>
-            <span id="sidebarRole" class="badge badge-purple">operator</span>
+            <span id="sidebarTenant" class="badge badge-info">—</span>
+            <span id="sidebarRole" class="badge badge-purple">—</span>
           </div>
         </div>
       </div>
@@ -59,14 +59,14 @@
       <header class="topbar">
         <div class="page-heading">
           <h1 id="pageTitle">Kontrol Merkezi</h1>
-          <p id="pageSubtitle">Kritik stok takibi, 5 ajanlı orkestrasyon ve yetkili onay kapısı</p>
+          <p id="pageSubtitle">Onayınızı bekleyen siparişler ve güncel stok durumu</p>
         </div>
 
         <div class="controls">
-          <!-- Yalnızca Admin girişinde görünen Şirket + Demo Rol Geçişi -->
+          <!-- Yalnızca Demo Admin girişinde görünen Şirket + Demo Rol Geçişi -->
           <div id="adminControls" class="admin-controls hidden">
             <label class="control-group">
-              <span>Şirket (Admin)</span>
+              <span>Şirket (Demo)</span>
               <select id="tenantSelect">
                 <option value="tenant_alpha">Alpha Elektronik A.Ş.</option>
                 <option value="tenant_beta">Beta Medikal Ltd.</option>
@@ -74,17 +74,17 @@
             </label>
 
             <label class="control-group">
-              <span>Demo Rol Geçişi (Admin)</span>
+              <span>Rol Görünümü (Demo)</span>
               <select id="roleSelect">
-                <option value="viewer">Viewer (İzleyici)</option>
-                <option value="operator">Operator (Başlatır)</option>
-                <option value="approver">Approver (Onaylar)</option>
-                <option value="admin">Admin (Yönetici)</option>
+                <option value="viewer">İzleyici</option>
+                <option value="operator">Operatör</option>
+                <option value="approver">Onay Yetkilisi</option>
+                <option value="admin">Yönetici</option>
               </select>
             </label>
 
             <button id="returnAdminBtn" class="btn btn-secondary btn-sm hidden" type="button">
-              Admin'e Dön
+              Yöneticiye Dön
             </button>
           </div>
 
@@ -93,9 +93,9 @@
             <span id="lockedUserText">Yetki Yükleniyor...</span>
           </div>
 
-          <label class="toggle-pill" title=".env dosyasında GEMINI_API_KEY tanımlıysa canlı LLM kullanılabilir">
+          <label id="liveLlmPill" class="toggle-pill hidden" title=".env dosyasında Gemini anahtarı tanımlıysa canlı analiz kullanılabilir">
             <input id="liveLlmToggle" type="checkbox" />
-            <span id="liveLlmLabel">Offline Mod</span>
+            <span id="liveLlmLabel">Otomatik Analiz (Yerel)</span>
           </label>
 
           <button id="themeToggleBtn" class="btn btn-secondary" type="button">Açık Tema</button>
@@ -111,96 +111,95 @@
         <!-- SAYFA 1: KONTROL MERKEZİ (/)                                   -->
         <!-- ============================================================== -->
         <section id="page-dashboard" class="page-view">
-          <div class="stats-row">
-            <div class="stat-card">
-              <span class="stat-label">Aktif Şirket</span>
-              <strong id="statTenantName" class="stat-value">—</strong>
+          <!-- EN ÜSTTE: Onayınızı bekleyen siparişler (1440x900 ekranda kaydırmadan görünür) -->
+          <section class="panel" id="pendingApprovalsPanel">
+            <div class="panel-header" style="margin-bottom:10px;">
+              <div>
+                <h2>Onayınızı bekleyen siparişler</h2>
+                <p class="panel-desc">Her talep yalnızca yetkili onayından sonra resmi siparişe dönüşür</p>
+              </div>
+              <span id="hitlStatusBadge" class="badge badge-neutral">Bekleyen Yok</span>
             </div>
-            <div class="stat-card">
-              <span class="stat-label">Kritik Stok Ürünleri</span>
-              <strong id="statCriticalCount" class="stat-value">0</strong>
+            <div id="decisionFeedback" class="alert card-feedback hidden" role="status"></div>
+            <div id="hitlContainer" class="empty-state">
+              Şu anda onayınızı bekleyen sipariş yok.
             </div>
-            <div class="stat-card">
-              <span class="stat-label">Onay Bekleyen Oturum</span>
-              <strong id="statPendingCount" class="stat-value">0</strong>
+          </section>
+
+          <div class="stats-row" style="margin-bottom:14px;">
+            <div class="stat-card" style="padding:12px 14px;">
+              <span class="stat-label">Şirket</span>
+              <strong id="statTenantName" class="stat-value" style="font-size:15px;">—</strong>
             </div>
-            <div class="stat-card">
-              <span class="stat-label">Kesilen Siparişler</span>
-              <strong id="statOrderCount" class="stat-value">0</strong>
+            <div class="stat-card" style="padding:12px 14px;">
+              <span class="stat-label">Kritik Stoktaki Ürün</span>
+              <strong id="statCriticalCount" class="stat-value" style="font-size:20px;">0</strong>
+            </div>
+            <div class="stat-card" style="padding:12px 14px;">
+              <span class="stat-label">Onay Bekleyen</span>
+              <strong id="statPendingCount" class="stat-value" style="font-size:20px;">0</strong>
+            </div>
+            <div class="stat-card" style="padding:12px 14px;">
+              <span class="stat-label">Oluşturulan Sipariş</span>
+              <strong id="statOrderCount" class="stat-value" style="font-size:20px;">0</strong>
             </div>
           </div>
 
-          <div class="main-grid">
-            <div class="left-col">
-              <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Stok Durumu &amp; Satın Alma Tetikleyici</h2>
-                    <p class="panel-desc">Kritik eşiğe düşen ürünler için 5 uzman ajanı tek tıkla başlatın</p>
-                  </div>
-                  <span class="badge badge-info">Multi-Tenant SQLite</span>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Ürün</th>
-                        <th>Mevcut / Kritik</th>
-                        <th>Hedef</th>
-                        <th>Bütçe Limiti</th>
-                        <th>Aksiyon</th>
-                      </tr>
-                    </thead>
-                    <tbody id="productsBody"></tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section class="panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Human-in-the-Loop (HITL) Yetkili Onay Kapısı</h2>
-                    <p class="panel-desc">Ajanlar burada duraklar; yalnızca yetkili rol onayladığında sipariş açılır</p>
-                  </div>
-                  <span id="hitlStatusBadge" class="badge badge-neutral">Oturum Yok</span>
-                </div>
-                <div id="hitlContainer" class="empty-state">
-                  Yukarıdaki tablodan bir ürün için <strong>"Ajanları Başlat"</strong> butonuna bastığınızda tedarikçi teklifi, sözleşme indirimi ve KDV dökümü burada onayınıza sunulur.
-                </div>
-              </section>
+          <section class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>Stok Durumu</h2>
+                <p class="panel-desc">Kritik seviyeye inen ürünler için satın alma talebi başlatabilirsiniz</p>
+              </div>
             </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ürün</th>
+                    <th>Mevcut / Kritik Seviye</th>
+                    <th>Hedef Stok</th>
+                    <th>Birim Bütçe</th>
+                    <th>İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="productsBody"></tbody>
+              </table>
+            </div>
+          </section>
 
-            <aside class="right-col">
-              <section class="panel sticky-panel">
-                <div class="panel-header">
-                  <div>
-                    <h2>Ajan Süre &amp; Adım Çizelgesi</h2>
-                    <p class="panel-desc">Her düğümün milisaniye bazlı canlı kara kutu kaydı</p>
-                  </div>
-                  <span class="badge badge-purple">WorkflowTracer</span>
-                </div>
+          <!-- Operatörün kendi talepleri ve yöneticinin başarısız/son talepleri -->
+          <section id="myRequestsPanel" class="panel hidden">
+            <div class="panel-header">
+              <div>
+                <h2 id="myRequestsTitle">Başlattığım Talepler</h2>
+                <p id="myRequestsSubtitle" class="panel-desc">Başlattığınız satın alma taleplerinin güncel durumu</p>
+              </div>
+            </div>
+            <div id="myRequestsBody"></div>
+          </section>
 
-                <div id="sessionPills" class="session-pills"></div>
-
-                <div id="traceSummaryBox" class="trace-summary hidden">
-                  <div><span>Toplam Süre</span><strong id="traceTotalMs">0 ms</strong></div>
-                  <div><span>En Yavaş Adım</span><strong id="traceSlowest">—</strong></div>
-                  <div><span>Adım / HITL</span><strong id="traceCounts">0 / 0</strong></div>
-                </div>
-
-                <div id="spansContainer" class="spans-list empty-state">
-                  Henüz seçili bir çalışma izi (trace) yok.
-                </div>
-
-                <div class="audit-section">
-                  <h3>Denetim Kaydı (Audit Log)</h3>
-                  <ul id="auditList" class="audit-list">
-                    <li class="muted">Süreç başlatıldığında ajan logları burada görünür.</li>
-                  </ul>
-                </div>
-              </section>
-            </aside>
-          </div>
+          <!-- Yalnızca Yönetici (admin) için varsayılanı KAPALI Teknik Detaylar -->
+          <details id="adminTechDetails" class="panel tech-details-panel hidden">
+            <summary>Teknik Detaylar (Yalnızca Yönetici)</summary>
+            <div style="margin-top:12px;">
+              <div id="sessionPills" class="session-pills"></div>
+              <div id="traceSummaryBox" class="trace-summary hidden">
+                <div><span>Toplam Süre</span><strong id="traceTotalMs">0 ms</strong></div>
+                <div><span>En Yavaş Adım</span><strong id="traceSlowest">—</strong></div>
+                <div><span>Adım / Onay</span><strong id="traceCounts">0 / 0</strong></div>
+              </div>
+              <div id="spansContainer" class="spans-list empty-state">
+                Henüz seçili bir çalışma kaydı yok.
+              </div>
+              <div class="audit-section">
+                <h3>İşlem Günlüğü</h3>
+                <ul id="auditList" class="audit-list">
+                  <li class="muted">Talep başlatıldığında teknik adımlar burada görünür.</li>
+                </ul>
+              </div>
+            </div>
+          </details>
         </section>
 
         <!-- ============================================================== -->
@@ -543,6 +542,32 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <!-- ONAY / RED KARAR PENCERESİ (CONFIRMATION DIALOG) -->
+  <div id="confirmDecisionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-backdrop" id="confirmModalBackdrop"></div>
+    <div class="modal-card" style="max-width:480px;">
+      <div class="modal-header">
+        <div>
+          <h2 id="confirmModalTitle">Siparişi Onayla</h2>
+          <p id="confirmModalSubtitle" class="panel-desc">Lütfen karar vermeden önce bilgileri kontrol edin</p>
+        </div>
+        <button id="confirmModalCloseBtn" class="btn btn-ghost" type="button">Vazgeç ✕</button>
+      </div>
+      <div class="modal-body" style="padding:18px 20px;">
+        <div id="confirmModalSummary" class="approval-fact" style="margin-bottom:12px;"></div>
+        <label id="confirmCommentGroup" class="control-group" style="margin-bottom:12px;">
+          <span id="confirmCommentLabel">Not (isteğe bağlı)</span>
+          <textarea id="confirmDecisionComment" rows="3" placeholder="Kısa bir not yazabilirsiniz..."></textarea>
+        </label>
+        <div id="confirmModalError" class="alert error hidden" style="margin:0 0 12px;"></div>
+        <div style="display:flex; gap:10px; justify-content:flex-end; flex-wrap:wrap;">
+          <button id="confirmCancelBtn" class="btn btn-secondary" type="button">Vazgeç</button>
+          <button id="confirmSubmitBtn" class="btn btn-success" type="button">Evet, Onayla</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

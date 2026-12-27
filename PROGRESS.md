@@ -51,7 +51,25 @@
 - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **105 passed in 85.65s (0:01:25)** (102 önceki + 3 yeni Part B gap testi).
 
 ## Açık Fazlar
-- [ ] Phase 3 — Sade yönetici arayüzü
+### Phase 3 — Sade Yönetici Arayüzü
+- [x] **Parça 3A** *(TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)*:
+  - En üstte **"Onayınızı bekleyen siparişler"** kartı (6 gerçek bilgi: *Ne alınıyor, Neden alınıyor, Kimden alınıyor, Toplam tutar `23.587,20 TL`, Tasarruf `2.184,00 TL`, Reddedilirse ne olur*; eksik değer `"Bilinmiyor"`).
+  - Trade-off karşılaştırması (*Ucuz Seçenek* / *Hızlı Seçenek*).
+  - `1440x900` ekranda kaydırma yapmadan görünür **Onayla / Reddet** butonları (ölçülen `bottom: 491.45px <= 900px`).
+  - Onay/red penceresi (`#confirmDecisionModal`), **sunucuda zorunlu red gerekçesi (`400`)**, gönderim sırasında `disabled` butonlar, kart içi sonuç mesajı (`#decisionFeedback`), açık boş durum mesajı.
+  - `operator` ve `viewer` için Onayla/Reddet gizli; operatör kendi taleplerini **"Başlattığım Talepler"** bölümünde (`is_mine`) görür.
+  - Sade Türkçe sunucu/UI mesajları (`procurement_agent.py`, `api/app.py`, `index.html`, `app.js`); eski `test_step6`/`test_step7` assertion'ları bozulmadan UI'da `humanizeErrorMessage` katmanı eklendi.
+  - Admin'e özel varsayılanı kapalı **`Teknik Detaylar (Yalnızca Yönetici)`** bölümü.
+  - Kopya DB (`ui_verify_phase3a.db`) ve `http://127.0.0.1:8092` üzerinde `1440x900` gerçek tarayıcıda **13/13 adım PASS** doğrulandı; yakalanan `"PRD-001 için ajanlar çalıştı..."` mesajı ve `<title>` sadeleştirildi; geçici sunucu kapatıldı.
+  - **Bağımsız Tarayıcı İncelemesi Düzeltmeleri (Gap 1–4):**
+    - [x] **Gap 1:** [procurement_agent.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/agents/procurement_agent.py), [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py), [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js): Teklifsiz / süresi dolmuş / bütçe dışı ürünler artık gerçek sade Türkçe `failure_reason` ile `error` bannerı gösteriyor; operatör ve onay yetkilisinin talep listesinde kalıcı olarak görünüyor.
+    - [x] **Gap 2:** `-50 Stok Düş` butonu `DEMO_MODE=false` iken gizlendi ve `POST /api/tenants/{tenant_id}/products/{product_id}/consume` sunucuda `403` ile engellendi (`422` Pydantic girdi doğrulaması korundu).
+    - [x] **Gap 3:** Dashboard ürün satırları `has_pending_request` ve `open_order_quantity` döndürüyor; UI `"Teklif İste"` yerine **`Onay bekliyor`** veya **`Sipariş yolda`** gösteriyor.
+    - [x] **Gap 4:** `#pendingApprovalsPanel` altına `18px` boşluk eklendi.
+    - Kopya DB (`ui_verify_p3a_gaps.db`) ve `http://127.0.0.1:8093` üzerinde gerçek tarayıcıda **7/7 PASS** doğrulandı; geçici sunucu kapatıldı.
+  - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **112 passed in 56.62s** (109 önceki + 3 yeni Parça 3A gap testi).
+- [ ] **Parça 3B** — Tedarikçi değiştirme (zorunlu yazılı gerekçe) + `audit_events` Karar Geçmişi ekranı
+- [ ] **Parça 3C** — Telefon uyumluluğu (`375px`) + 4 rolle son tarayıcı doğrulaması
 - [ ] Phase 4 — Gerçekçi demo verisi (AdventureWorks)
 - [ ] Phase 5 — Dürüst AI değerlendirmesi
 

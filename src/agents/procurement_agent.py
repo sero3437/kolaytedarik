@@ -38,6 +38,13 @@ class ProcurementNarrative(BaseModel):
     risk_notes: list[str] = Field(default_factory=list)
 
 
+def _format_money_tr(value: float, currency: str = "TRY") -> str:
+    """Tutarı Türkçe para biçiminde (ör. 23.587,20 TL) döndürür."""
+    formatted = f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    unit = "TL" if currency.upper() == "TRY" else currency.upper()
+    return f"{formatted} {unit}"
+
+
 def _match_supplier_contract_benefits(
     supplier_id: str,
     clauses: list[ContractClause],
@@ -87,11 +94,22 @@ def run_procurement_agent(
     clauses: list[ContractClause] = state.get("contract_clauses") or []
 
     if inventory is None or not quotes:
+        raw_quotes = repo.get_supplier_quotes(tenant_id=tenant_id, product_id=product_id) if inventory is not None else []
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if inventory is None:
+            reason_tr = "Ürün envanterde bulunamadığı için talep oluşturulamadı."
+        elif not raw_quotes:
+            reason_tr = "Bu ürün için kayıtlı bir tedarikçi teklifi bulunamadı."
+        elif all(q.valid_until < today_str for q in raw_quotes):
+            reason_tr = "Tüm tedarikçi tekliflerinin geçerlilik süresi dolmuş."
+        else:
+            reason_tr = "Uygun tedarikçi teklifi bulunamadı (teslim süresi veya en az alım adedi şartı karşılanmadı)."
         return {
             "recommendation": None,
             "current_step": "procurement_no_quotes",
+            "errors": [reason_tr],
             "audit_log": [
-                "Procurement Agent: Değerlendirilecek uygun tedarikçi teklifi bulunamadı."
+                f"Procurement Agent: {reason_tr}"
             ],
         }
 
@@ -174,7 +192,7 @@ def run_procurement_agent(
                     moq=quote.moq,
                     reliability_score=quote.reliability_score,
                     status="over_budget",
-                    reason=f"Bütçe tavanını ({max_total_budget} {quote.currency}) aşıyor.",
+                    reason=f"Bütçe tavanını ({_format_money_tr(max_total_budget, quote.currency)}) aşıyor.",
                 )
             )
             continue
@@ -189,11 +207,19 @@ def run_procurement_agent(
         )
 
     if not candidates:
+        base_currencies = {(q.currency or "TRY").strip().upper() for q in quotes}
+        if currency_mismatch_items and not over_budget_items:
+            reason_tr = "Tüm tedarikçi teklifleri TRY dışında bir para biriminde olduğu için karşılaştırılamadı."
+        elif over_budget_items:
+            reason_tr = "Tüm tedarikçi teklifleri belirlenen bütçe sınırını aşıyor."
+        else:
+            reason_tr = f"Değerlendirilebilecek uygun teklif kalmadı ({', '.join(sorted(base_currencies))})."
         return {
             "recommendation": None,
             "current_step": "procurement_over_budget",
+            "errors": [reason_tr],
             "audit_log": [
-                "Procurement Agent: Bütçe sınırına uyan teklif kalmadı -> "
+                f"Procurement Agent: {reason_tr} -> "
                 + ", ".join(rejected_for_budget)
             ],
         }
@@ -210,19 +236,22 @@ def run_procurement_agent(
         inventory.days_until_stockout is not None
         and selected["quote"].lead_time_days > inventory.days_until_stockout
     ):
+        days_text = f"{inventory.days_until_stockout:.1f}".replace(".", ",")
         default_risks.append(
             f"Teslimat süresi ({selected['quote'].lead_time_days} gün), tahmini stok tükenme "
-            f"süresinden ({inventory.days_until_stockout} gün) uzun; acil güvenlik stoğu gerekebilir."
+            f"süresinden ({days_text} gün) uzun; bu arada stok bitebilir."
         )
 
     payment_note = (
         f", {selected['payment_days']} gün vade" if selected["payment_days"] is not None else ""
     )
+    rel_text = f"{selected['quote'].reliability_score:.1f}".replace(".", ",")
+    disc_text = f"{selected['breakdown'].discount_rate:g}".replace(".", ",")
     default_justification = (
-        f"{selected['quote'].supplier_name} ({selected['quote'].supplier_id}) en avantajlı toplam "
-        f"maliyet ({selected['breakdown'].grand_total} {selected['breakdown'].currency}, "
-        f"%{selected['breakdown'].discount_rate} sözleşme indirimi{payment_note}) ve "
-        f"{selected['quote'].reliability_score}/5.0 güvenilirlik skoru ile seçildi."
+        f"{selected['quote'].supplier_name} en avantajlı toplam tutar "
+        f"({_format_money_tr(selected['breakdown'].grand_total, selected['breakdown'].currency)}, "
+        f"%{disc_text} sözleşme indirimi{payment_note}) ve "
+        f"{rel_text}/5 güvenilirlik puanı ile önerildi."
     )
 
     # Eğer LLM aktifse, bütçe içi adaylar arasından seçim gerekçesini ve risk notlarını zenginleştirir
@@ -287,8 +316,10 @@ def run_procurement_agent(
                     reliability_score=q.reliability_score,
                     status="selected",
                     reason=(
-                        f"Ajan Önerisi: En düşük toplam maliyet ({bd.grand_total} {bd.currency}, "
-                        f"%{bd.discount_rate} sözleşme indirimi) ve {q.reliability_score}/5.0 güvenilirlik."
+                        f"Önerilen tedarikçi: En düşük toplam tutar "
+                        f"({_format_money_tr(bd.grand_total, bd.currency)}, "
+                        f"%{bd.discount_rate:g} sözleşme indirimi) ve "
+                        f"{str(q.reliability_score).replace('.', ',')}/5 güvenilirlik puanı."
                     ),
                 )
             )
@@ -305,7 +336,7 @@ def run_procurement_agent(
                     moq=q.moq,
                     reliability_score=q.reliability_score,
                     status="alternative",
-                    reason=f"Seçilen tekliften +{diff} {bd.currency} daha pahalı.",
+                    reason=f"Önerilen tekliften +{_format_money_tr(diff, bd.currency)} daha pahalı.",
                 )
             )
 
@@ -322,7 +353,7 @@ def run_procurement_agent(
         if raw_q.valid_until < today_str:
             reasons.append(f"teklif geçerlilik tarihi dolmuş ({raw_q.valid_until})")
         if raw_q.moq > quantity:
-            reasons.append(f"MOQ={raw_q.moq} > sipariş {quantity} adet")
+            reasons.append(f"en az {raw_q.moq} adet alım şartı var, ihtiyaç {quantity} adet")
         if raw_q.lead_time_days > selected["quote"].lead_time_days:
             reasons.append(f"teslim süresi {raw_q.lead_time_days} gün")
         compared_suppliers.append(
