@@ -351,9 +351,9 @@ class ChromaHybridContractStore(ContractSearchStore):
 class FallbackContractStore(ContractSearchStore):
     """
     Birincil (ör. Gemini) arama deposu çalışma anında ağ/zaman aşımı/kota hatası
-    verdiğinde o istek için yerel (local) indekse düşen; birincil depo düzeldiğinde
-    otomatik olarak ona geri dönen sarmalayıcı sınıf.
-    Programlama hatalarını (TypeError vb.) gizlemez.
+    verdiğinde o istek için yerel (local) indekse düşen; hata sonrası cooldown_seconds
+    (varsayılan 60 sn) boyunca birincil sağlayıcıyı atlayıp tüm isteğin ~15 sn içinde
+    dönmesini sağlayan sarmalayıcı sınıf. Programlama hatalarını (TypeError vb.) gizlemez.
     """
 
     def __init__(
@@ -362,11 +362,14 @@ class FallbackContractStore(ContractSearchStore):
         fallback_store: ContractSearchStore,
         primary_provider_name: str,
         fallback_provider_name: str,
+        cooldown_seconds: float = 60.0,
     ) -> None:
         self.primary_store = primary_store
         self.fallback_store = fallback_store
         self.primary_provider_name = primary_provider_name
         self.fallback_provider_name = fallback_provider_name
+        self.cooldown_seconds: float = float(cooldown_seconds)
+        self._cooldown_until: float = 0.0
         self.last_fallback_active: bool = False
         self.last_fallback_message: str = ""
 
@@ -381,7 +384,18 @@ class FallbackContractStore(ContractSearchStore):
         active_only: bool = True,
         top_k: int = 5,
     ) -> list[SearchResult]:
+        import time
         from src.config.llm_factory import _sanitize_error_message, is_recoverable_provider_error
+
+        now = time.monotonic()
+        if now < self._cooldown_until:
+            return self.fallback_store.hybrid_search(
+                tenant_id=tenant_id,
+                query=query,
+                supplier_id=supplier_id,
+                active_only=active_only,
+                top_k=top_k,
+            )
 
         try:
             results = self.primary_store.hybrid_search(
@@ -391,18 +405,21 @@ class FallbackContractStore(ContractSearchStore):
                 active_only=active_only,
                 top_k=top_k,
             )
+            self._cooldown_until = 0.0
             self.last_fallback_active = False
             self.last_fallback_message = ""
             return results
         except Exception as exc:
             if not is_recoverable_provider_error(exc):
                 raise
+            self._cooldown_until = time.monotonic() + self.cooldown_seconds
             logger.warning(
                 "Birincil arama sağlayıcısı (%s) geçici olarak erişilemedi (%s: %s); "
-                "istek yerel indeksten karşılandı.",
+                "%.0f sn boyunca yerel indeks kullanılacak.",
                 self.primary_provider_name,
                 type(exc).__name__,
                 _sanitize_error_message(exc),
+                self.cooldown_seconds,
             )
             self.last_fallback_active = True
             self.last_fallback_message = (

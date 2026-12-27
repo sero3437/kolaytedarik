@@ -135,18 +135,40 @@ class LocalDeterministicEmbeddingProvider(EmbeddingProvider):
 
 
 class GeminiEmbeddingProvider(EmbeddingProvider):
-    """Google Gemini Embedding API'sini kullanan üretim seviyesi sağlayıcı."""
+    """
+    Google GenAI SDK (google.genai.Client) kullanan üretim seviyesi sağlayıcı.
+    Not: langchain_google_genai içindeki request_options gerçek zaman aşımını
+    uygulamadığı için doğrudan HttpOptions(timeout=<milisaniye>) kullanılır.
+    """
 
-    def __init__(self, api_key: str, model_name: str = "models/gemini-embedding-001") -> None:
-        from langchain_google_genai import GoogleGenerativeAIEmbeddings
+    def __init__(
+        self,
+        api_key: str,
+        model_name: str = "models/gemini-embedding-001",
+        timeout_seconds: Optional[float] = None,
+        base_url: Optional[str] = None,
+    ) -> None:
+        from google import genai
+        from google.genai import types
 
         from src.config.llm_factory import DEFAULT_GEMINI_TIMEOUT_SECONDS
 
+        effective_timeout_s = (
+            float(timeout_seconds) if timeout_seconds is not None else float(DEFAULT_GEMINI_TIMEOUT_SECONDS)
+        )
+        timeout_ms = max(100, int(effective_timeout_s * 1000))
+        http_opts_kwargs: dict = {
+            "timeout": timeout_ms,
+            "retry_options": types.HttpRetryOptions(attempts=1),
+        }
+        if base_url:
+            http_opts_kwargs["base_url"] = base_url
+
         self._model_name = model_name
-        self._client = GoogleGenerativeAIEmbeddings(
-            model=model_name,
-            google_api_key=api_key,
-            request_options={"timeout": DEFAULT_GEMINI_TIMEOUT_SECONDS},
+        self._timeout_seconds = effective_timeout_s
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(**http_opts_kwargs),
         )
         self._cached_dim: Optional[int] = None
 
@@ -157,15 +179,19 @@ class GeminiEmbeddingProvider(EmbeddingProvider):
     @property
     def dimension(self) -> int:
         if self._cached_dim is None:
-            sample = self._client.embed_query("dimension probe")
+            sample = self.embed_query("dimension probe")
             self._cached_dim = len(sample)
         return self._cached_dim
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._client.embed_documents(texts)
+        if not texts:
+            return []
+        resp = self._client.models.embed_content(model=self._model_name, contents=texts)
+        return [list(emb.values) for emb in (resp.embeddings or [])]
 
     def embed_query(self, text: str) -> list[float]:
-        return self._client.embed_query(text)
+        resp = self._client.models.embed_content(model=self._model_name, contents=text)
+        return list((resp.embeddings or [])[0].values)
 
 
 def get_embedding_provider(settings: Optional[Settings] = None) -> EmbeddingProvider:

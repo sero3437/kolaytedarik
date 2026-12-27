@@ -91,8 +91,9 @@ def test_5a_fix1_embed_query_outage_falls_back_and_recovers(tmp_path: Path, monk
     assert w_body["embedding_fallback_active"] is True
     assert "çevrimdışı" in w_body["embedding_status_message"].lower()
 
-    # 3) Gemini tekrar erişilebilir olduğunda otomatik olarak Gemini'ye geri dönmeli
+    # 3) 60 saniyelik bekleme süresi dolup Gemini düzeldiğinde otomatik olarak Gemini'ye geri dönmeli
     flaky.fail_query = False
+    app.state.runtime.store._cooldown_until = 0.0
     calls_before = flaky.query_calls
     c_rec = client.get("/api/tenants/tenant_alpha/contracts?query=toplu+alim+indirimi", headers=headers)
     assert c_rec.status_code == 200, c_rec.text

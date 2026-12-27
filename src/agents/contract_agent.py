@@ -129,6 +129,71 @@ def _extract_tr_word_numbers(text: str) -> set[int]:
     return found
 
 
+def _extract_segment_rates(seg: str) -> list[float]:
+    """Tek bir cümle/parça içindeki tüm yüzde indirim oranlarını (%8, %6,5, yüzde dokuz) çıkarır."""
+    rates: list[float] = []
+    # 1) %X / %X,Y
+    for m in re.finditer(r"%\s*(\d+(?:[.,]\d+)?)", seg):
+        rates.append(float(m.group(1).replace(",", ".")))
+    # 2) "yüzde 9" / "yüzde 6,5"
+    for m in re.finditer(r"yüzde\s+(\d+(?:[.,]\d+)?)", seg):
+        rates.append(float(m.group(1).replace(",", ".")))
+    # 3) "yüzde sekiz" / "yüzde on beş" (rakam olmayan kelime sayısı)
+    for m in re.finditer(r"yüzde\s+([a-zçğıöşü]+(?:\s+[a-zçğıöşü]+)?)", seg):
+        words = m.group(1).split()
+        # Yalnızca baştan Türkçe sayı sözcüğüyle başlayan kelimeleri al
+        collected = []
+        for w in words:
+            if w in _TR_UNITS or w in _TR_TENS or w == "yüz":
+                collected.append(w)
+            else:
+                break
+        if collected:
+            for wval in _extract_tr_word_numbers(" ".join(collected)):
+                if 0 <= wval <= 100:
+                    rates.append(float(wval))
+    return rates
+
+
+def _extract_segment_thresholds(seg: str) -> tuple[list[tuple[int, Optional[int]]], bool]:
+    """
+    Tek bir cümle/parça içindeki adet/birim aralıklarını ve alt sınır eşiklerini döndürür.
+    Geri dönüş: ([(min_qty, max_qty_or_None), ...], miktardan_bagimsiz_mi)
+    """
+    if "miktardan bağımsız" in seg or "miktara bakılmaksızın" in seg:
+        return [], True
+
+    found: list[tuple[int, Optional[int]]] = []
+    # 1) Aralık: "100-199 adet" / "100 - 199 birim"
+    for m in re.finditer(r"(\d+)\s*-\s*(\d+)\s*(?:adet|birim|parça)?", seg):
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if hi >= lo:
+            found.append((lo, hi))
+
+    # 2) Sayısal eşik: "100+", "en az 120 birimlik", "250 adet ve üzeri", "80 ve yukarısı"
+    # Aralık içinde yakalanmış sayıları tekrar eklememek için basit kontrol yapıyoruz.
+    range_nums = {lo for lo, _ in found} | {hi for _, hi in found if hi is not None}
+    for m in re.finditer(
+        r"(?:en\s+az\s+)?(\d+)\s*(?:\+|(?:adet|birim|parça|ve\s+üzeri|ve\s+yukarısı|ve\s+fazlası|üzeri|yukarısı|fazlası|birimlik))",
+        seg,
+    ):
+        num = int(m.group(1))
+        if num not in range_nums:
+            found.append((num, None))
+
+    # 3) Yazı ile Türkçe eşik: "yüz adet ve üzeri", "iki yüz elli adet", "iki yüz adet ve fazlası"
+    tr_num_pat = r"(?:(?:bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz)\s+)?yüz(?:\s+(?:on|yirmi|otuz|kırk|elli|altmış|yetmiş|seksen|doksan))?(?:\s+(?:bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz))?"
+    for m in re.finditer(
+        rf"\b({tr_num_pat})\s*(?:adet|birim|parça|birimlik|ve\s+üzeri|ve\s+yukarısı|ve\s+fazlası)",
+        seg,
+    ):
+        for wval in _extract_tr_word_numbers(m.group(1)):
+            if wval >= 10:
+                found.append((wval, None))
+
+    return found, False
+
+
 def _live_text_supports_discount(
     text: str,
     title: str,
@@ -136,35 +201,101 @@ def _live_text_supports_discount(
     order_quantity: Optional[int],
 ) -> tuple[bool, str]:
     """
-    Canlı LLM tarafından okunan indirim oranının ve varsa adet eşiğinin
-    madde metni tarafından (rakam veya Türkçe yazı) gerçekten desteklendiğini doğrular.
+    Canlı LLM tarafından okunan indirim oranını KENDİ eşiği veya aralığıyla eşleştirerek
+    doğrular (rakam ve Türkçe yazı dahil). Eşleşme belirsizse indirimi uygulamaz.
     """
-    combined = normalize_turkish_text(f"{title} {text}")
-    # Metinde %X, yüzde X, yüzde <yazı> biçiminde geçen oranları topla
-    supported_rates: set[float] = set()
-    for m in re.finditer(r"%\s*(\d+(?:[.,]\d+)?)", combined):
-        supported_rates.add(float(m.group(1).replace(",", ".")))
-    for m in re.finditer(r"yüzde\s*(\d+(?:[.,]\d+)?)", combined):
-        supported_rates.add(float(m.group(1).replace(",", ".")))
-    for m in re.finditer(r"yüzde\s+([a-zçğıöşü]+(?:\s+[a-zçğıöşü]+)?)", combined):
-        for wval in _extract_tr_word_numbers(m.group(1)):
-            if 0 <= wval <= 100:
-                supported_rates.add(float(wval))
-    if any(p in combined for p in ("sıfır", "indirim yok", "iskonto yok", "iskonto uygulanmaz", "tanımlanmamıştır")):
-        supported_rates.add(0.0)
+    body_norm = normalize_turkish_text(text)
+    combined_norm = normalize_turkish_text(f"{title} {text}")
 
-    if round(rate, 4) not in {round(r, 4) for r in supported_rates}:
-        return False, f"bildirilen %{rate} oranı madde metninde bulunmuyor"
+    # Ondalık virgülleri (%6,5) bozmadan cümle / kademe parçalarına ayır
+    segments = [
+        s.strip()
+        for s in re.split(r"[.;\n]+|,(?!\d)", body_norm)
+        if s.strip()
+    ]
 
-    # Eşik kontrolü: metinde en az / üzeri / fazlası / aralığında eşiği varsa ve adet altındaysa reddet
-    if rate > 0.0 and order_quantity is not None:
-        thresholds: list[int] = []
-        for m in re.finditer(r"(?:en\s+az\s+)?(\d+)\s*(?:-\s*\d+\s*)?(?:adet|birim|parça|ve\s+üzeri|ve\s+yukarısı|ve\s+fazlası)", combined):
-            thresholds.append(int(m.group(1)))
-        for m in re.finditer(r"((?:bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz)?\s*yüz(?:\s+[a-zçğıöşü]+)?)\s*(?:adet|birim|parça)", combined):
-            thresholds.extend(_extract_tr_word_numbers(m.group(1)))
-        if thresholds and order_quantity < min(thresholds):
-            return False, f"sipariş adedi ({order_quantity}) madde eşiğinin ({min(thresholds)}) altında"
+    tiers: list[tuple[int, Optional[int], float]] = []
+    explicit_zero = any(
+        p in combined_norm
+        for p in (
+            "sıfır",
+            "indirim yok",
+            "iskonto yok",
+            "iskonto uygulanmaz",
+            "indirim yapılmaz",
+            "tanımlanmamıştır",
+            "düşüş yoktur",
+            "herhangi bir düşüş yoktur",
+        )
+    )
+    ambiguous_seen = False
+
+    for seg in segments:
+        # Olumsuz sınır cümleleri ("120 birimin altındaki alımlarda indirim yapılmaz") pozitif kademe değildir
+        if any(neg in seg for neg in ("altında", "altındaki")):
+            continue
+        seg_rates = _extract_segment_rates(seg)
+        if not seg_rates:
+            continue
+        seg_thresholds, unconditional = _extract_segment_thresholds(seg)
+        if len(seg_rates) != 1:
+            ambiguous_seen = True
+            continue
+        seg_rate = seg_rates[0]
+        if seg_rate == 0.0:
+            explicit_zero = True
+            continue
+        if len(seg_thresholds) == 1:
+            lo, hi = seg_thresholds[0]
+            tiers.append((lo, hi, seg_rate))
+        elif unconditional and not seg_thresholds:
+            tiers.append((0, None, seg_rate))
+        else:
+            # Oran metinde var ama hangi adet eşiğine ait olduğu belirsiz
+            ambiguous_seen = True
+
+    if rate == 0.0:
+        if order_quantity is not None and tiers:
+            matching = [
+                (lo, hi, r) for (lo, hi, r) in tiers
+                if order_quantity >= lo and (hi is None or order_quantity <= hi)
+            ]
+            if matching:
+                return False, f"sipariş adedi ({order_quantity}) için metinde aktif indirim kademesi var"
+            return True, ""
+        if explicit_zero:
+            return True, ""
+        return False, "metinde %0 indirim koşulu doğrulanamadı"
+
+    # rate > 0.0
+    if not tiers:
+        if ambiguous_seen:
+            return False, f"bildirilen %{rate} oranının hangi adet eşiğine ait olduğu metinde belirsiz"
+        return False, f"bildirilen %{rate} oranı ve koşulu madde metninde bulunmuyor"
+
+    if order_quantity is None:
+        if any(round(r, 4) == round(rate, 4) for _, _, r in tiers):
+            return True, ""
+        return False, f"bildirilen %{rate} oranı madde kademelerinde bulunmuyor"
+
+    matching = [
+        (lo, hi, r) for (lo, hi, r) in tiers
+        if order_quantity >= lo and (hi is None or order_quantity <= hi)
+    ]
+    if not matching:
+        min_req = min(lo for lo, _, _ in tiers)
+        return False, f"sipariş adedi ({order_quantity}) madde eşiğinin ({min_req}) altında"
+
+    best_lo = max(lo for lo, _, _ in matching)
+    best_rates = {round(r, 4) for lo, _, r in matching if lo == best_lo}
+    if len(best_rates) != 1:
+        return False, f"sipariş adedi ({order_quantity}) için birden fazla çelişkili oran bulundu"
+    expected_rate = next(iter(best_rates))
+    if round(rate, 4) != expected_rate:
+        return (
+            False,
+            f"sipariş adedi ({order_quantity}) için bildirilen %{rate} oranı doğru kademe (%{expected_rate}) ile uyuşmuyor",
+        )
     return True, ""
 
 
