@@ -32,6 +32,8 @@ def ingest_contracts(
         persist_directory=persist_directory,
     )
     count = store.upsert_chunks(chunks)
+    # Diskten silinen sözleşmelerin eski parçalarını ChromaDB'den temizle
+    store.remove_missing_contracts({c.chunk_id for c in chunks})
     return store, count
 
 

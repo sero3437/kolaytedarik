@@ -10,6 +10,7 @@
 #    aramasını Reciprocal Rank Fusion (RRF) formülüyle birleştirir.
 # ==============================================================================
 
+from datetime import datetime, timezone
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -107,6 +108,8 @@ def _chunk_from_chroma_record(chunk_id: str, document: str, meta: dict[str, Any]
         source_file=str(meta["source_file"]),
         citation=str(meta["citation"]),
         product_scope=_parse_product_scope_meta(meta.get("product_scope")),
+        start_date=str(meta["start_date"]) if meta.get("start_date") else None,
+        end_date=str(meta["end_date"]) if meta.get("end_date") else None,
     )
 
 
@@ -169,6 +172,8 @@ class ChromaHybridContractStore(ContractSearchStore):
                 "source_file": c.source_file,
                 "citation": c.citation,
                 "product_scope": ",".join(c.product_scope) if c.product_scope else "all",
+                "start_date": c.start_date or "",
+                "end_date": c.end_date or "",
             }
             for c in chunks
         ]
@@ -180,6 +185,28 @@ class ChromaHybridContractStore(ContractSearchStore):
             metadatas=metadatas,
         )
         return len(chunks)
+
+    def remove_missing_contracts(self, valid_chunk_ids: set[str]) -> int:
+        """Diskten silinen veya kaldırılan sözleşmelerin eski parçalarını ChromaDB'den siler."""
+        existing = self._collection.get(include=[])
+        existing_ids = list(existing.get("ids") or [])
+        stale_ids = [cid for cid in existing_ids if cid not in valid_chunk_ids]
+        if stale_ids:
+            self._collection.delete(ids=stale_ids)
+        return len(stale_ids)
+
+    def delete_contract_chunks(self, contract_id: str, tenant_id: Optional[str] = None) -> int:
+        """Belirli bir sözleşmenin tüm parçalarını ChromaDB'den kaldırır."""
+        where_clause: dict[str, Any] = (
+            {"$and": [{"tenant_id": tenant_id}, {"contract_id": contract_id}]}
+            if tenant_id
+            else {"contract_id": contract_id}
+        )
+        existing = self._collection.get(where=where_clause, include=[])
+        ids = list(existing.get("ids") or [])
+        if ids:
+            self._collection.delete(ids=ids)
+        return len(ids)
 
     def hybrid_search(
         self,
@@ -213,9 +240,22 @@ class ChromaHybridContractStore(ContractSearchStore):
         filtered_docs: list[str] = filtered_records["documents"]
         filtered_metas: list[dict[str, Any]] = filtered_records["metadatas"]
 
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         chunk_by_id: dict[str, ContractChunk] = {}
         for cid, doc, meta in zip(filtered_ids, filtered_docs, filtered_metas):
-            chunk_by_id[cid] = _chunk_from_chroma_record(cid, doc, meta)
+            chunk = _chunk_from_chroma_record(cid, doc, meta)
+            # Sorgu anında (query time) başlangıç/bitiş tarihi kontrolü:
+            # Sunucu çalışırken günü dolan sözleşmeler active_only aramadan elenir.
+            if active_only:
+                if chunk.end_date and today_str > chunk.end_date:
+                    continue
+                if chunk.start_date and today_str < chunk.start_date:
+                    continue
+            chunk_by_id[cid] = chunk
+
+        filtered_ids = list(chunk_by_id.keys())
+        if not filtered_ids:
+            return []
 
         # Adım 2: VEKTÖR ARAMASI (Chroma HNSW kosinüs benzerliği + aynı where filtresi)
         query_vector = self._embedder.embed_query(query)
@@ -226,8 +266,17 @@ class ChromaHybridContractStore(ContractSearchStore):
             n_results=candidate_count,
             include=["metadatas", "distances"],
         )
-        vector_ranked_ids: list[str] = (vector_raw.get("ids") or [[]])[0]
-        vector_distances: list[float] = (vector_raw.get("distances") or [[]])[0]
+        vector_ranked_ids: list[str] = [
+            cid for cid in ((vector_raw.get("ids") or [[]])[0]) if cid in chunk_by_id
+        ]
+        vector_distances: list[float] = [
+            dist
+            for cid, dist in zip(
+                (vector_raw.get("ids") or [[]])[0],
+                (vector_raw.get("distances") or [[]])[0],
+            )
+            if cid in chunk_by_id
+        ]
         vector_rank_map = {cid: rank for rank, cid in enumerate(vector_ranked_ids, start=1)}
         # Cosine space'de similarity = 1.0 - distance
         vector_sim_map = {

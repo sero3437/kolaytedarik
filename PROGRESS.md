@@ -31,27 +31,24 @@
 - **Son Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **84 passed in 21.35s** (62 mevcut + 13 Phase 1 + 9 review-gap testi).
 
 ## Phase 2 — Kullanıcılar, Güvenlik ve Kalıcılık
-### Part A: 2.1, 2.2, 2.3, 2.5 (TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)
+### Part A: 2.1, 2.2, 2.3, 2.5 (ONAYLANDI & COMMIT EDİLDİ — `749fa49`)
 - **Hazırlık:** `data/procurement.db.backup_phase2a_20261227` yedeği alındı; `langgraph-checkpoint-sqlite==3.2.0` `.venv`'e kuruldu ve `pyproject.toml`'a eklendi.
-- [x] **2.1 Kullanıcı hesapları:** `tenants` ve `users` tabloları (idempotent migration, mevcut ürün/stok/sipariş korunur). E-posta benzersiz (`COLLATE NOCASE`), `trim + lowercase`, format doğrulama. `user_id` bazlı onay/SoD. CLI aracı: `src/security/auth_cli.py` (`getpass` ile şifre, varsayılan yok, min 10 karakter). Admin-only kullanıcı uçları (`GET/POST /api/users`, `PATCH /api/users/{user_id}`, `POST /api/users/{user_id}/reset-password`, `POST /api/auth/change-password`). Geçici şifre kilidi (`403`), son aktif admin koruması (`409`), kullanıcı silme yok.
-- [x] **2.2 Demo hesaplar:** `ensure_demo_users` yalnızca `DEMO_MODE=true` iken `@example.com` rezerve demo hesaplarını oluşturur (10 karakter kuralından muaf). `DEMO_MODE=false` olduğunda giriş ve mevcut demo oturumları `401` ile reddedilir.
-- [x] **2.3 Oturumlar:** `auth_sessions` tablosu SQLite'ta yalnızca **SHA-256 token hash'i** saklar (1 saat TTL). Pasife alma, rol değişimi ve şifre sıfırlama oturumları anında siler. `email + IP` (5) ve `IP` (20) rate limit; tek tip hata mesajı + `DUMMY_PASSWORD_HASH` zamanlama koruması.
-- [x] **2.5 Yetkiler:** `/api/health` yanıtından `tenants` kaldırıldı. `/api/eval/run` ve `/api/traces/{thread_id}` yalnızca `admin` (`403` diğer rollerde); admin dışı dashboard yanıtlarından `spans`/`trace_summary` çıkarıldı. Başlatan `user_id` kendi siparişini onaylayamaz ve mal kabul yapamaz (`403`, tek-admin `DEMO_MODE` istisnası).
-- [x] **Kural C:** Sabit `TENANT_CATALOG` kaldırıldı; tüm uç noktalar SQLite `tenants` tablosunu kullanıyor.
-- [x] **Kural D:** `src/eval/evaluator.py` kendi bellek-içi DB'sinde geçici kullanıcılar oluşturuyor.
-- **Bağımsız İnceleme Düzeltmeleri (Gap 1–6):**
-  - [x] **Gap 1 (UI + Gerçek Tarayıcı Doğrulaması):** Admin-only **"Kullanıcılar"** sayfası (`/users`: listeleme, ekleme, rol değiştirme, pasife/aktife alma, şifre sıfırlama, tek seferlik geçici şifre kutusu + `"e-posta gönderilmez"` notu), kapatılamayan zorunlu **"Şifre Değiştirme Zorunlu"** ekranı (`#forcePasswordOverlay`), admin dışı rollerden `Kullanıcılar` ve `Güvenlik & Eval` menü öğelerinin gizlenmesi, çıkışta tablo DOM temizliği ve `/` yönlendirmesi (`replaceState`). Geçici DB ve `http://127.0.0.1:8091` üzerinde gerçek tarayıcıda **tüm akışlar PASS** doğrulandı; geçici sunucu kapatıldı.
-  - [x] **Gap 2 (Demo/Gerçek izolasyonu):** Demo admin yalnızca demo kullanıcı (`is_demo=True`) oluşturabilir; gerçek kullanıcıları listeleyemez, değiştiremez veya sıfırlayamaz (`403`).
-  - [x] **Gap 3 (`impersonate` kısıtı):** `impersonate` yalnızca `is_demo=True` demo hesaplara izin verir; gerçek admin `DEMO_MODE=true` olsa bile başka şirkete geçemez (`403`).
-  - [x] **Gap 4 (Aynı şifre yasağı):** `change-password`, mevcut/geçici şifreyle aynı yeni şifreyi `400` ile reddeder.
-  - [x] **Gap 5 (Oturum iptali & rate limit):** Şifre değişince mevcut oturum hariç diğer tüm oturumlar kapatılır (`delete_user_sessions(..., keep_raw_token=...)`). Yanlış `current_password` denemeleri `429` ile sınırlandırılır.
-  - [x] **Gap 6 (`LAST_ADMIN` ayrımı):** Son aktif admin kuralı gerçek (`is_demo=0`) ve demo (`is_demo=1`) adminleri ayrı sayar.
-- **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **96 passed in 77.76s (0:01:17)** (91 önceki + 5 yeni Part A review-gap testi).
+- [x] **2.1–2.3, 2.5 + Gap 1–6:** E-posta girişi, `tenants`/`users`/`auth_sessions` tabloları, CLI, `/users` ve zorunlu şifre değiştirme UI, demo/gerçek izolasyonu, `impersonate` kısıtı, `LAST_ADMIN` ayrımı, tarayıcı doğrulaması.
+- **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **96 passed in 77.76s (0:01:17)**.
 
-### Part B: 2.4, 2.6, 2.7 (BAŞLANMADI — Part A onayı bekleniyor)
-- [ ] **2.4** Kalıcı `SqliteSaver` checkpointer + workflow/approval/audit SQLite tabloları + F/G/H kuralları
-- [ ] **2.6** Sözleşme başlangıç/bitiş tarihleri & ChromaDB silme temizliği
-- [ ] **2.7** `logistics_agent` dürüst mesajı
+### Part B: 2.4, 2.6, 2.7 (TAMAMLANDI — ONAY BEKLİYOR, COMMIT EDİLMEDİ)
+- **Yedek:** `data/procurement.db.backup_phase2b_20261227` yedeği alındı.
+- [x] **2.4 Kalıcılık & SqliteSaver:** `MemorySaver` yerine `SqliteSaver` (`<db_stem>_checkpoints.db`). `workflow_sessions` tablosu ve `(tenant_id, product_id)` üzerinde `WHERE status IN ('starting', 'awaiting_approval')` **DB partial unique index** eklendi; çökme sonrası kalan `starting` kayıtları startup'ta ve rezervasyon öncesinde otomatik `failed` yapılır. `audit_events` tablosu eklendi.
+- [x] **Restart & Sipariş Aktörleri (`user_id`):** `purchase_orders` tablosuna `initiated_by_user_id` ve `approved_by_user_id` sütunları eklendi (`LogisticsOrder` + `logistics_agent` + `logistics_tools`). Mal kabul SoD kontrolü artık bellek içi `sessions` yerine doğrudan DB'deki `initiated_by_user_id` alanını okuyor. Restart testinde bekleyen onay, çift sipariş, bayat onay, iptal edilmiş talep ve mal kabul SoD doğrulandı.
+- [x] **Migration (`tenants` backfill):** `init_schema()` mevcut `products`/`suppliers`/`supplier_quotes`/`purchase_orders`/`stock_movements`/`users` tablolarındaki her `tenant_id` için eksik `tenants` satırını `INSERT OR IGNORE` ile tamamlıyor.
+- [x] **2.6 Sözleşme Tarihleri & ChromaDB Temizliği:** `start_date`/`end_date` eklendi (`data/contracts/*.md` dahil); `status != "draft"` iken geçmiş `end_date` otomatik `expired` türetilir. `ChromaHybridContractStore.remove_missing_contracts` ve `delete_contract_chunks` eklendi; `ingest_contracts` diskten silinen sözleşmeleri ChromaDB'den kaldırıyor.
+- [x] **2.7 `logistics_agent` Dürüst Mesaj:** `"Sipariş oluşturuldu, tedarikçiye henüz iletilmedi."` olarak güncellendi.
+- [x] **Part A Reload Bug Fix:** [app.js](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/web/app.js) ilk açılışında `applyAuthSession` artık `navigateTo(state.route, false)` öncesinde çalışıyor; admin `/users` veya `/eval` yenileyince `/` sayfasına yönlendirilmiyor.
+- **Bağımsız İnceleme Düzeltmeleri (Part B Gap 1–3):**
+  - [x] **Gap 1:** [store.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/rag/store.py) `hybrid_search` artık `active_only=True` iken `start_date`/`end_date` değerlerini **sorgu anında** kontrol ediyor; sunucu çalışırken günü dolan sözleşmeler hem RAG aramasından hem de stale-approval kontrolünden eleniyor.
+  - [x] **Gap 2:** [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py) `reset_demo()` artık checkpoint dosyasını kapatıp silmiyor (`WinError 32` önlendi); açık bağlantı üzerinden yalnızca `checkpoints` / `writes` / `checkpoint_writes` tablolarını temizliyor.
+  - [x] **Gap 3:** [repository.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/db/repository.py) (`get_purchase_order_by_thread`) ve [app.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/api/app.py): Sipariş DB'ye yazılmış ama `workflow_sessions` güncellenmeden hata olmuşsa, retry talebi `cancelled` yapmıyor; mevcut PO ve doğru `approved_by_user_id` ile `completed` olarak kurtarıp `workflow_recovered_completed` denetim kaydı ekliyor.
+- **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **105 passed in 85.65s (0:01:25)** (102 önceki + 3 yeni Part B gap testi).
 
 ## Açık Fazlar
 - [ ] Phase 3 — Sade yönetici arayüzü

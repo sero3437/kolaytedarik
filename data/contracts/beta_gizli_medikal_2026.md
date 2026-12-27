@@ -5,6 +5,8 @@ supplier_id: SUP-B1
 supplier_name: Gizli Medikal Tedarik
 status: active
 effective_year: 2026
+start_date: 2026-01-01
+end_date: 2027-12-31
 product_scope:
   - PRD-001
 ---

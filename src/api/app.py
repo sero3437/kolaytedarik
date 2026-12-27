@@ -21,6 +21,7 @@ import hmac
 import html
 import mimetypes
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -35,7 +36,7 @@ from typing import Literal, Optional
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
 
 from src.agents.contract_agent import run_contract_agent
@@ -200,6 +201,8 @@ class AppRuntime:
 
         self.repo = SQLiteRepository(db_path=resolved_db)
         seed_database_if_empty(self.repo)
+        # Sunucu çökmesi/restart sonrası 'starting' durumunda kalan kayıtları temizle
+        self.repo.recover_stale_starting_workflows(max_age_seconds=0)
         # Demo kullanıcılar yalnızca DEMO_MODE=true iken oluşturulur
         if self.demo_mode:
             ensure_demo_users(self.repo)
@@ -209,7 +212,15 @@ class AppRuntime:
             embedding_provider=LocalDeterministicEmbeddingProvider(),
         )
         self.tracer = WorkflowTracer()
-        self.checkpointer = MemorySaver()
+        # Kalıcı LangGraph checkpointer (SqliteSaver): bekleyen onaylar restart sonrası korunur
+        self._checkpoint_path = (
+            ":memory:"
+            if resolved_db == ":memory:"
+            else str(Path(resolved_db).with_name(f"{Path(resolved_db).stem}_checkpoints.db"))
+        )
+        self._checkpoint_conn = sqlite3.connect(self._checkpoint_path, check_same_thread=False)
+        self.checkpointer = SqliteSaver(self._checkpoint_conn)
+        self.checkpointer.setup()
         self.offline_graph = build_procurement_graph(
             repo=self.repo,
             store=self.store,
@@ -218,7 +229,7 @@ class AppRuntime:
             tracer=self.tracer,
         )
         self.live_graph = None
-        # Oturumların son durumlarını hızlı dashboard listesi için bellekte özetleriz
+        # Eski/test erişimi için önbellek sözlüğü; gerçek kaynak SQLite workflow_sessions tablosudur
         self.sessions: dict[str, dict] = {}
         # IP ve email+IP bazlı başarısız giriş deneme zaman damgaları (rate limiting)
         self._login_attempts: dict[str, list[float]] = {}
@@ -259,18 +270,25 @@ class AppRuntime:
         return self.live_graph
 
     def reset_demo(self) -> None:
-        """Tüm demo verilerini, oturumları ve trace kayıtlarını temiz başlangıca döndürür."""
+        """
+        Tüm demo verilerini, kalıcı oturumları ve trace kayıtlarını temiz başlangıca döndürür.
+        Windows WinError 32'yi önlemek için checkpoint dosyası kapatılmaz veya silinmez;
+        yalnızca tabloları açık bağlantı üzerinden temizlenir.
+        """
         seed_database(self.repo)
+        self.repo.clear_workflow_sessions()
         self.tracer.clear()
-        self.checkpointer = MemorySaver()
-        self.offline_graph = build_procurement_graph(
-            repo=self.repo,
-            store=self.store,
-            llm=None,
-            checkpointer=self.checkpointer,
-            tracer=self.tracer,
-        )
-        self.live_graph = None
+        with self._locks_guard:
+            with self._checkpoint_conn:
+                existing_tables = {
+                    row[0]
+                    for row in self._checkpoint_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                for tbl in ("checkpoints", "writes", "checkpoint_writes"):
+                    if tbl in existing_tables:
+                        self._checkpoint_conn.execute(f"DELETE FROM {tbl}")
         self.sessions.clear()
 
     def check_login_rate_limit(self, email_ip_key: str, ip_key: str) -> None:
@@ -565,6 +583,14 @@ def create_app(
         # Mevcut oturum açık kalır, kullanıcının diğer tüm oturumları anında kapatılır
         current_token = authorization.split(" ", 1)[1].strip() if authorization else ""
         runtime.repo.delete_user_sessions(session["user_id"], keep_raw_token=current_token)
+        runtime.repo.append_audit_event(
+            tenant_id=session["base_tenant_id"],
+            actor_user_id=session["user_id"],
+            action="password_changed",
+            resource_type="user",
+            resource_id=session["user_id"],
+            reason="Kullanıcı kendi şifresini güncelledi.",
+        )
         return {"status": "password_changed", "must_change_password": False}
 
     @app.post("/api/auth/impersonate")
@@ -679,6 +705,14 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        runtime.repo.append_audit_event(
+            tenant_id=ctx.tenant_id,
+            actor_user_id=session["user_id"],
+            action="user_created",
+            resource_type="user",
+            resource_id=user["user_id"],
+            reason=f"Yeni kullanıcı eklendi: {user['email']} ({user['role']})",
+        )
         return {
             "user": user,
             "temporary_password": temp_password,
@@ -715,6 +749,14 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Kullanıcı bu şirkette bulunamadı.")
+        runtime.repo.append_audit_event(
+            tenant_id=ctx.tenant_id,
+            actor_user_id=session["user_id"],
+            action="user_updated",
+            resource_type="user",
+            resource_id=user_id,
+            reason=f"role={updated['role']}, is_active={updated['is_active']}",
+        )
         return {"user": updated}
 
     @app.post("/api/users/{user_id}/reset-password")
@@ -739,6 +781,14 @@ def create_app(
             must_change_password=True,
             revoke_sessions=True,
             is_demo=bool(target["is_demo"]),
+        )
+        runtime.repo.append_audit_event(
+            tenant_id=ctx.tenant_id,
+            actor_user_id=session["user_id"],
+            action="user_password_reset",
+            resource_type="user",
+            resource_id=user_id,
+            reason="Admin tarafından şifre sıfırlandı.",
         )
         return {
             "user": updated,
@@ -776,12 +826,10 @@ def create_app(
             for p in products
         ]
         orders = [o.model_dump() for o in runtime.repo.list_purchase_orders(tenant_id)]
-        # Yalnızca bu şirkete ait oturumları en yeniden eskiye sırala;
+        # Kalıcı SQLite workflow_sessions tablosundan oku (restart sonrası bekleyen onaylar korunur);
         # admin dışı rollerde teknik trace (spans, trace_summary) gizlenir.
         tenant_sessions = []
-        for s in reversed(list(runtime.sessions.values())):
-            if s["tenant_id"] != tenant_id:
-                continue
+        for s in runtime.repo.list_workflow_sessions(tenant_id):
             if ctx.role == "admin":
                 tenant_sessions.append(s)
             else:
@@ -806,46 +854,39 @@ def create_app(
         try:
             session = runtime.get_valid_session(authorization)
             ctx = runtime.resolve_context(authorization)
+            authorize_tenant_action(
+                context=ctx,
+                action="start_workflow",
+                resource_tenant_id=ctx.tenant_id,
+                resource_label="satın alma iş akışı",
+            )
 
-            # Aynı (tenant_id, product_id) için grafı çalıştırmadan ÖNCE atomik rezervasyon al
-            product_key = (ctx.tenant_id, payload.product_id)
-            with runtime._locks_guard:
-                active_pending = next(
-                    (
-                        s for s in runtime.sessions.values()
-                        if s.get("tenant_id") == ctx.tenant_id
-                        and s.get("product_id") == payload.product_id
-                        and s.get("status") == "awaiting_approval"
-                    ),
-                    None,
+            mode = "live_gemini" if payload.use_live_llm else "offline"
+            from src.graph.workflow import make_thread_id
+            thread_id = make_thread_id(tenant_id=ctx.tenant_id, product_id=payload.product_id)
+
+            # DB unique partial index ile (tenant_id, product_id) için tek aktif talep rezervasyonu
+            try:
+                runtime.repo.reserve_workflow_session(
+                    thread_id=thread_id,
+                    tenant_id=ctx.tenant_id,
+                    product_id=payload.product_id,
+                    initiated_by_user_id=session["user_id"],
+                    mode=mode,
                 )
-                if active_pending is not None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"'{payload.product_id}' ürünü için zaten onay bekleyen bir sipariş talebi "
-                            f"var ({active_pending['thread_id']}). Önce onu onaylayın veya reddedin."
-                        ),
-                    )
-                if product_key in runtime._in_flight_starts:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"'{payload.product_id}' ürünü için şu anda başlatılmakta olan "
-                            "başka bir satın alma süreci var. Lütfen birkaç saniye sonra tekrar kontrol edin."
-                        ),
-                    )
-                runtime._in_flight_starts.add(product_key)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
 
             try:
                 graph = runtime.get_graph(use_live_llm=payload.use_live_llm)
-                mode = "live_gemini" if payload.use_live_llm else "offline"
-                thread_id, state = start_procurement_workflow(
+                _, state = start_procurement_workflow(
                     graph=graph,
                     tenant_id=ctx.tenant_id,
                     product_id=payload.product_id,
+                    thread_id=thread_id,
                     max_retries=runtime.settings.max_procurement_retries,
                     context=ctx,
+                    initiated_by_user_id=session["user_id"],
                 )
                 serialized = _serialize_state(
                     thread_id=thread_id,
@@ -853,14 +894,44 @@ def create_app(
                     tracer=runtime.tracer,
                     mode=mode,
                 )
-                serialized["initiated_by_username"] = session["base_username"]
+                serialized["initiated_by_user_id"] = session["user_id"]
+                serialized["initiated_by_username"] = session["user_id"]
                 serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
+                runtime.repo.save_workflow_session(
+                    thread_id=thread_id,
+                    tenant_id=ctx.tenant_id,
+                    product_id=payload.product_id,
+                    status=serialized["status"],
+                    current_step=serialized["current_step"],
+                    mode=mode,
+                    initiated_by_user_id=session["user_id"],
+                    approved_by_user_id=None,
+                    payload=serialized,
+                )
+                runtime.repo.append_audit_event(
+                    tenant_id=ctx.tenant_id,
+                    actor_user_id=session["user_id"],
+                    action="workflow_started",
+                    resource_type="workflow",
+                    resource_id=thread_id,
+                    reason=f"Ürün={payload.product_id}, durum={serialized['status']}",
+                )
                 runtime.sessions[thread_id] = serialized
                 return serialized
-            finally:
-                # Hata alsa da awaiting_approval dışında bitse de rezervasyonu güvenli şekilde serbest bırak
-                with runtime._locks_guard:
-                    runtime._in_flight_starts.discard(product_key)
+            except Exception as exc:
+                # Hata olursa rezervasyonu 'failed' olarak kapat ki ürün sonsuza dek kilitli kalmasın
+                runtime.repo.save_workflow_session(
+                    thread_id=thread_id,
+                    tenant_id=ctx.tenant_id,
+                    product_id=payload.product_id,
+                    status="failed",
+                    current_step="failed",
+                    mode=mode,
+                    initiated_by_user_id=session["user_id"],
+                    approved_by_user_id=None,
+                    payload={"errors": [str(exc)]},
+                )
+                raise
         except HTTPException:
             raise
         except PermissionError as exc:
@@ -876,7 +947,7 @@ def create_app(
     ) -> dict:
         """Duraklatılmış oturumu atomik kilit, SoD ve RBAC + Cross-Tenant kontrolüyle onaylar/reddeder."""
         with runtime.get_decision_lock(thread_id):
-            existing = runtime.sessions.get(thread_id)
+            existing = runtime.repo.get_workflow_session(thread_id) or runtime.sessions.get(thread_id)
             use_live = bool(existing and existing.get("mode") == "live_gemini")
             try:
                 session = runtime.get_valid_session(authorization)
@@ -906,6 +977,62 @@ def create_app(
                     raise PermissionError(
                         "Görevler ayrılığı (SoD) ihlali: Kendi başlattığınız satın alma sürecini onaylayamazsınız!"
                     )
+
+                # Kurtarma Kontrolü: Sipariş DB'ye zaten yazılmış ama workflow_sessions
+                # kaydedilmeden önce süreç hata almışsa, talebi ASLA 'cancelled' yapma;
+                # mevcut siparişle 'completed' olarak tamamla ve denetim kaydı düş.
+                already_created_po = runtime.repo.get_purchase_order_by_thread(ctx.tenant_id, thread_id)
+                if already_created_po is not None and (
+                    existing is None or existing.get("status") != "completed"
+                ):
+                    initiator_uid = (
+                        already_created_po.initiated_by_user_id
+                        or (
+                            existing.get("initiated_by_user_id") or existing.get("initiated_by_username")
+                            if existing is not None
+                            else None
+                        )
+                    )
+                    approver_uid = already_created_po.approved_by_user_id or session["user_id"]
+                    recovered = dict(existing) if existing is not None else {
+                        "thread_id": thread_id,
+                        "tenant_id": ctx.tenant_id,
+                        "product_id": already_created_po.product_id,
+                        "mode": "offline",
+                    }
+                    recovered.update(
+                        {
+                            "status": "completed",
+                            "current_step": "order_created",
+                            "logistics_order": already_created_po.model_dump(),
+                            "initiated_by_user_id": initiator_uid,
+                            "initiated_by_username": initiator_uid,
+                            "approved_by_user_id": approver_uid,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                    runtime.repo.save_workflow_session(
+                        thread_id=thread_id,
+                        tenant_id=ctx.tenant_id,
+                        product_id=already_created_po.product_id,
+                        status="completed",
+                        current_step="order_created",
+                        mode=recovered.get("mode", "offline"),
+                        initiated_by_user_id=initiator_uid,
+                        approved_by_user_id=approver_uid,
+                        payload=recovered,
+                    )
+                    runtime.repo.append_audit_event(
+                        tenant_id=ctx.tenant_id,
+                        actor_user_id=approver_uid,
+                        action="workflow_recovered_completed",
+                        resource_type="workflow",
+                        resource_id=thread_id,
+                        reason="Sipariş veritabanında mevcut olduğu için oturum tamamlandı olarak kurtarıldı.",
+                        details={"order_id": already_created_po.order_id},
+                    )
+                    runtime.sessions[thread_id] = recovered
+                    return recovered
 
                 # Yalnızca 'awaiting_approval' durumundaki talepler onaylanabilir veya reddedilebilir
                 if existing is not None and existing.get("status") != "awaiting_approval":
@@ -1023,6 +1150,25 @@ def create_app(
                             f"Bayat onay engellendi: {reason_text}"
                         ]
                         existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        runtime.repo.save_workflow_session(
+                            thread_id=thread_id,
+                            tenant_id=ctx.tenant_id,
+                            product_id=existing["product_id"],
+                            status="cancelled",
+                            current_step="cancelled",
+                            mode=existing.get("mode", "offline"),
+                            initiated_by_user_id=existing.get("initiated_by_user_id") or existing.get("initiated_by_username"),
+                            approved_by_user_id=None,
+                            payload=existing,
+                        )
+                        runtime.repo.append_audit_event(
+                            tenant_id=ctx.tenant_id,
+                            actor_user_id=session["user_id"],
+                            action="workflow_stale_cancelled",
+                            resource_type="workflow",
+                            resource_id=thread_id,
+                            reason=reason_text,
+                        )
                         runtime.sessions[thread_id] = existing
                         # Graf thread'ini de kapat ki fiyat eski haline dönse bile tekrar onaylanamasın
                         graph_config = {"configurable": {"thread_id": thread_id}}
@@ -1054,6 +1200,7 @@ def create_app(
                     approver_name=ctx.user_name,
                     comment=payload.comment,
                     context=ctx,
+                    approver_user_id=session["user_id"],
                 )
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -1067,9 +1214,37 @@ def create_app(
                 tracer=runtime.tracer,
                 mode=mode,
             )
-            if existing is not None and "initiated_by_username" in existing:
-                serialized["initiated_by_username"] = existing["initiated_by_username"]
+            initiator_uid = (
+                existing.get("initiated_by_user_id") or existing.get("initiated_by_username")
+                if existing is not None
+                else None
+            )
+            serialized["initiated_by_user_id"] = initiator_uid
+            serialized["initiated_by_username"] = initiator_uid
+            serialized["approved_by_user_id"] = session["user_id"]
             serialized["updated_at"] = datetime.now(timezone.utc).isoformat()
+            runtime.repo.save_workflow_session(
+                thread_id=thread_id,
+                tenant_id=ctx.tenant_id,
+                product_id=serialized["product_id"],
+                status=serialized["status"],
+                current_step=serialized["current_step"],
+                mode=mode,
+                initiated_by_user_id=initiator_uid,
+                approved_by_user_id=session["user_id"],
+                payload=serialized,
+            )
+            runtime.repo.append_audit_event(
+                tenant_id=ctx.tenant_id,
+                actor_user_id=session["user_id"],
+                action="workflow_approved" if payload.decision == "approved" else "workflow_rejected",
+                resource_type="workflow",
+                resource_id=thread_id,
+                reason=payload.comment or "",
+                details={
+                    "order_id": (serialized.get("logistics_order") or {}).get("order_id"),
+                },
+            )
             runtime.sessions[thread_id] = serialized
             return serialized
 
@@ -1089,7 +1264,7 @@ def create_app(
                 detail="RBAC Yetki İhlali: Teknik izleme kayıtları yalnızca 'admin' rolüne açıktır.",
             )
 
-        session = runtime.sessions.get(thread_id)
+        session = runtime.repo.get_workflow_session(thread_id) or runtime.sessions.get(thread_id)
         if session is None:
             raise HTTPException(status_code=404, detail=f"Oturum bulunamadı: '{thread_id}'")
         if session["tenant_id"] != ctx.tenant_id:
@@ -1439,19 +1614,14 @@ def create_app(
                 resource_tenant_id=tenant_id,
                 resource_label="mal kabul işlemi",
             )
-            # Görevler Ayrılığı (SoD): Siparişi başlatan kişi mal kabul YAPAMAZ!
-            # Yalnızca DEMO_MODE=true iken tek-admin demo akışı istisnadır.
-            origin_session = next(
-                (
-                    s for s in runtime.sessions.values()
-                    if s.get("tenant_id") == tenant_id
-                    and (s.get("logistics_order") or {}).get("order_id") == order_id
-                ),
-                None,
-            )
+            # Görevler Ayrılığı (SoD): Siparişi başlatan user_id mal kabul YAPAMAZ!
+            # Restart sonrası atlatılmaması için doğrudan veritabanındaki sipariş kaydından okunur.
+            existing_order = runtime.repo.get_purchase_order(tenant_id=tenant_id, order_id=order_id)
+            if existing_order is None:
+                raise HTTPException(status_code=404, detail=f"Sipariş bulunamadı: '{order_id}'")
             if (
-                origin_session is not None
-                and origin_session.get("initiated_by_username") == session["user_id"]
+                existing_order.initiated_by_user_id is not None
+                and existing_order.initiated_by_user_id == session["user_id"]
                 and not (runtime.demo_mode and session["base_role"] == "admin")
             ):
                 raise PermissionError(
@@ -1461,6 +1631,8 @@ def create_app(
                 tenant_id=tenant_id,
                 order_id=order_id,
             )
+        except HTTPException:
+            raise
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1469,6 +1641,14 @@ def create_app(
         if updated_order is None:
             raise HTTPException(status_code=404, detail=f"Sipariş bulunamadı: '{order_id}'")
 
+        runtime.repo.append_audit_event(
+            tenant_id=tenant_id,
+            actor_user_id=session["user_id"],
+            action="order_received",
+            resource_type="purchase_order",
+            resource_id=order_id,
+            reason="Mal kabul tamamlandı.",
+        )
         return updated_order.model_dump()
 
     @app.post("/api/eval/run")

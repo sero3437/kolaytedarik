@@ -8,9 +8,10 @@
 # status) ve kesin kaynak adresi (citation) yapıştırılır.
 # ==============================================================================
 
+from datetime import datetime, timezone
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -38,6 +39,8 @@ class ContractChunk(BaseModel):
         default_factory=lambda: ["all"],
         description="Sözleşmenin geçerli olduğu ürün kodları veya ['all']",
     )
+    start_date: Optional[str] = Field(default=None, description="Başlangıç tarihi (YYYY-MM-DD)")
+    end_date: Optional[str] = Field(default=None, description="Bitiş tarihi (YYYY-MM-DD)")
 
 
 # Sözleşme başındaki "--- ... ---" YAML üst bilgi bloğunu yakalayan düzenli ifade (regex)
@@ -109,6 +112,26 @@ def parse_and_chunk_contract(
     else:
         product_scope = ["all"]
 
+    raw_start = meta.get("start_date")
+    raw_end = meta.get("end_date")
+    start_date = str(raw_start).strip() if raw_start is not None and str(raw_start).strip() else None
+    end_date = str(raw_end).strip() if raw_end is not None and str(raw_end).strip() else None
+
+    # Sözleşme bitiş/başlangıç tarihi verilmişse 'expired' durumunu tarihten türet
+    raw_status = str(meta["status"]).strip().lower()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    derived_status: Literal["active", "expired", "draft"]
+    if raw_status == "draft":
+        derived_status = "draft"
+    elif end_date is not None and today_str > end_date:
+        derived_status = "expired"
+    elif start_date is not None and today_str < start_date:
+        derived_status = "draft"
+    elif raw_status == "expired":
+        derived_status = "expired"
+    else:
+        derived_status = "active"
+
     source_file = file_path.name
     contract_id = str(meta["contract_id"])
     chunks: list[ContractChunk] = []
@@ -142,13 +165,15 @@ def parse_and_chunk_contract(
                     contract_id=contract_id,
                     supplier_id=str(meta["supplier_id"]),
                     supplier_name=str(meta["supplier_name"]),
-                    status=meta["status"],
+                    status=derived_status,
                     effective_year=int(meta["effective_year"]),
                     clause_number=clause_number,
                     title=title,
                     source_file=source_file,
                     citation=citation,
                     product_scope=product_scope,
+                    start_date=start_date,
+                    end_date=end_date,
                 )
             )
 

@@ -1277,15 +1277,15 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// İlk açılış
+// İlk açılış: Önce kayıtlı oturum/rol geri yüklenir, SONRA route guard çalışır
 applyTheme(localStorage.getItem("procurement_theme") || "dark");
-navigateTo(state.route, false);
 initHealthAndDemoMode();
 
 const savedSession = localStorage.getItem("procureai_session");
 if (state.token && savedSession) {
   try {
     applyAuthSession(JSON.parse(savedSession));
+    navigateTo(state.route, false);
     if (!state.mustChangePassword) {
       loadDashboard()
         .then(() => {
@@ -1297,7 +1297,9 @@ if (state.token && savedSession) {
     }
   } catch (_) {
     clearAuthSession();
+    navigateTo("/", false);
   }
 } else {
   clearAuthSession();
+  navigateTo("/", false);
 }

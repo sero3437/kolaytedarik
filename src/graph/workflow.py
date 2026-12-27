@@ -211,6 +211,7 @@ def build_procurement_graph(
         if isinstance(human_response, ApprovalDecision):
             decision = human_response.status
             approver_name = (human_response.approver_name or "Yetkili").strip()
+            approver_user_id = human_response.approver_user_id
             comment = human_response.comment
             decided_at = human_response.decided_at or datetime.now(timezone.utc).isoformat()
         elif isinstance(human_response, dict):
@@ -222,6 +223,7 @@ def build_procurement_graph(
                 )
             decision = raw_decision
             approver_name = str(human_response.get("approver_name") or "Yetkili").strip()
+            approver_user_id = human_response.get("approver_user_id")
             comment = human_response.get("comment")
             decided_at = human_response.get("decided_at") or datetime.now(timezone.utc).isoformat()
         else:
@@ -230,6 +232,7 @@ def build_procurement_graph(
         approval_obj = ApprovalDecision(
             status=decision,
             approver_name=approver_name,
+            approver_user_id=approver_user_id,
             comment=comment,
             decided_at=decided_at,
         )
@@ -360,6 +363,7 @@ def start_procurement_workflow(
     max_retries: int = 2,
     context: Optional[TenantContext] = None,
     trace_id: Optional[str] = None,
+    initiated_by_user_id: Optional[str] = None,
 ) -> tuple[str, ProcurementState]:
     """
     Belirli bir şirket ve ürün için yeni bir thread_id ile iş akışını başlatır.
@@ -383,6 +387,7 @@ def start_procurement_workflow(
         trigger_reason=trigger_reason,
         max_retries=max_retries,
         thread_id=resolved_thread_id,
+        initiated_by_user_id=initiated_by_user_id,
     )
     # config: LangGraph Checkpointer'a thread_id'yi, WorkflowTracer'a trace_id'yi iletir
     config = {"configurable": {"thread_id": resolved_thread_id, "trace_id": resolved_trace_id}}
@@ -399,6 +404,7 @@ def resume_procurement_approval(
     comment: Optional[str] = None,
     context: Optional[TenantContext] = None,
     trace_id: Optional[str] = None,
+    approver_user_id: Optional[str] = None,
 ) -> ProcurementState:
     """
     Duraklatılmış bir satın alma oturumunu (thread_id) Cross-Tenant ve opsiyonel
@@ -451,6 +457,7 @@ def resume_procurement_approval(
             resume={
                 "decision": decision,
                 "approver_name": approver_name.strip(),
+                "approver_user_id": approver_user_id,
                 "comment": comment,
             }
         ),

@@ -369,6 +369,7 @@ def test_orders_survive_restart_open_orders_prevent_reorder_and_goods_received(
     # 1. Uygulama oturumu: sipariş kes
     app1 = create_app(db_path=db_file, chroma_persist_dir=None, demo_mode=False)
     app1.state.runtime.repo.create_user("tenant_alpha", "op@persist.test", "Persist Op", "operator", "PersistOpPass12!", False, False)
+    app1.state.runtime.repo.create_user("tenant_alpha", "op2@persist.test", "Persist Op 2", "operator", "PersistOp2Pass1!", False, False)
     app1.state.runtime.repo.create_user("tenant_alpha", "appr@persist.test", "Persist Appr", "approver", "PersistApprPass1!", False, False)
     c1 = TestClient(app1)
     op_h1 = _login(c1, "op@persist.test", "PersistOpPass12!")
@@ -383,6 +384,7 @@ def test_orders_survive_restart_open_orders_prevent_reorder_and_goods_received(
     app2 = create_app(db_path=db_file, chroma_persist_dir=None, demo_mode=False)
     c2 = TestClient(app2)
     op_h2 = _login(c2, "op@persist.test", "PersistOpPass12!")
+    op2_h2 = _login(c2, "op2@persist.test", "PersistOp2Pass1!")
 
     dash = c2.get("/api/tenants/tenant_alpha/dashboard", headers=op_h2)
     assert len(dash.json()["orders"]) == 1
@@ -395,8 +397,10 @@ def test_orders_survive_restart_open_orders_prevent_reorder_and_goods_received(
     assert st2.json()["current_step"] == "no_order_needed"
     assert st2.json()["recommendation"] is None
 
-    # Mal kabul (receive) işlemi siparişi kapatıp stoğu 18 + 182 = 200 yapmalı
-    rec_res = c2.post(f"/api/tenants/tenant_alpha/orders/{order_id}/receive", headers=op_h2)
+    # SoD: siparişi başlatan op@persist.test restart sonrası mal kabul YAPAMAZ (403)
+    assert c2.post(f"/api/tenants/tenant_alpha/orders/{order_id}/receive", headers=op_h2).status_code == 403
+    # Farklı operatör (op2@persist.test) mal kabul yapıp stoğu 18 + 182 = 200 yapmalı
+    rec_res = c2.post(f"/api/tenants/tenant_alpha/orders/{order_id}/receive", headers=op2_h2)
     assert rec_res.status_code == 200
     assert rec_res.json()["status"] == "delivered"
     prod = app2.state.runtime.repo.get_product("tenant_alpha", "PRD-001")

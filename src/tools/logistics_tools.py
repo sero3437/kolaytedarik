@@ -22,6 +22,8 @@ def create_logistics_tools(repo: ProcurementRepository, tenant_id: str) -> list:
         lead_time_days: int,
         currency: str = "TRY",
         thread_id: Optional[str] = None,
+        initiated_by_user_id: Optional[str] = None,
+        approved_by_user_id: Optional[str] = None,
     ) -> dict:
         """Onaylanmış satın alma kararını resmi sipariş kaydına dönüştürür."""
         order = repo.create_purchase_order(
@@ -33,6 +35,8 @@ def create_logistics_tools(repo: ProcurementRepository, tenant_id: str) -> list:
             currency=currency,
             lead_time_days=lead_time_days,
             thread_id=thread_id,
+            initiated_by_user_id=initiated_by_user_id,
+            approved_by_user_id=approved_by_user_id,
         )
         return order.model_dump()
 

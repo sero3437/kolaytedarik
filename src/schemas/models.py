@@ -174,6 +174,7 @@ class ApprovalDecision(BaseModel):
 
     status: Literal["pending", "approved", "rejected"] = Field(default="pending")
     approver_name: Optional[str] = Field(default=None, description="Onaylayan veya reddeden yetkili")
+    approver_user_id: Optional[str] = Field(default=None, description="Onaylayan yetkilinin benzersiz user_id değeri")
     comment: Optional[str] = Field(default=None, description="Yetkili notu / gerekçesi")
     decided_at: Optional[str] = Field(default=None, description="Karar zaman damgası")
 
@@ -191,3 +192,5 @@ class LogisticsOrder(BaseModel):
     status: Literal["created", "in_transit", "delivered", "cancelled"] = Field(default="created")
     estimated_delivery_date: str = Field(..., min_length=1)
     created_at: str = Field(..., min_length=1)
+    initiated_by_user_id: Optional[str] = Field(default=None, description="Süreci başlatan kullanıcının user_id değeri")
+    approved_by_user_id: Optional[str] = Field(default=None, description="Siparişi onaylayan yetkilinin user_id değeri")

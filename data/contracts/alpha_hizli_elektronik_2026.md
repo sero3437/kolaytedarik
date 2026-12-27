@@ -5,6 +5,8 @@ supplier_id: SUP-A2
 supplier_name: Hızlı Elektronik Ltd.
 status: active
 effective_year: 2026
+start_date: 2026-01-01
+end_date: 2027-12-31
 product_scope: all
 ---
 

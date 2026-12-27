@@ -94,6 +94,8 @@ def run_logistics_agent(
     get_status_tool = tools["get_order_status_tool"]
 
     # Resmi siparişi deterministik Python/veritabanı aracı üzerinden oluştur
+    initiated_by_user_id = state.get("initiated_by_user_id")  # type: ignore[arg-type]
+    approved_by_user_id = getattr(approval, "approver_user_id", None)
     order_dict = create_order_tool.invoke(
         {
             "product_id": recommendation.product_id,
@@ -103,6 +105,8 @@ def run_logistics_agent(
             "lead_time_days": recommendation.expected_delivery_days,
             "currency": recommendation.cost_breakdown.currency,
             "thread_id": state.get("thread_id"),
+            "initiated_by_user_id": initiated_by_user_id,
+            "approved_by_user_id": approved_by_user_id,
         }
     )
     # "**order_dict" sözlükteki tüm anahtarları Pydantic LogisticsOrder alanlarına eşler ve doğrular
@@ -125,8 +129,8 @@ def run_logistics_agent(
 
     approver_label = approval.approver_name or "Yetkili"
     dispatch_note = (
-        f"Onaylayan: {approver_label}. Tedarikçiye sipariş bildirimi iletildi; "
-        f"tahmini teslimat tarihi: {order.estimated_delivery_date}."
+        f"Onaylayan: {approver_label}. Sipariş oluşturuldu, tedarikçiye henüz iletilmedi. "
+        f"Tahmini teslimat tarihi: {order.estimated_delivery_date}."
     )
 
     # Opsiyonel LLM yalnızca sevkiyat/takip açıklamasını zenginleştirir; sipariş verilerine dokunamaz

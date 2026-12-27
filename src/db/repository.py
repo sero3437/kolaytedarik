@@ -14,6 +14,7 @@
 # - self: Bir sınıfın içindeki metotların kendi nesnesine erişmesini sağlar.
 # ==============================================================================
 
+import json
 import sqlite3
 import threading
 import uuid
@@ -78,6 +79,8 @@ class ProcurementRepository(ABC):
         currency: str,
         lead_time_days: int,
         thread_id: Optional[str] = None,
+        initiated_by_user_id: Optional[str] = None,
+        approved_by_user_id: Optional[str] = None,
     ) -> LogisticsOrder:
         """Onaylanan satın alma önerisini resmi sipariş kaydına dönüştürür."""
 
@@ -207,6 +210,10 @@ class SQLiteRepository(ProcurementRepository):
                 }
                 if "thread_id" not in cols:
                     conn.execute("ALTER TABLE purchase_orders ADD COLUMN thread_id TEXT")
+                if "initiated_by_user_id" not in cols:
+                    conn.execute("ALTER TABLE purchase_orders ADD COLUMN initiated_by_user_id TEXT")
+                if "approved_by_user_id" not in cols:
+                    conn.execute("ALTER TABLE purchase_orders ADD COLUMN approved_by_user_id TEXT")
                 conn.execute(
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_purchase_orders_tenant_thread
@@ -251,8 +258,60 @@ class SQLiteRepository(ProcurementRepository):
                         created_at TEXT NOT NULL,
                         FOREIGN KEY (user_id) REFERENCES users(user_id)
                     );
+
+                    -- 9. Kalıcı İş Akışı Oturumları (restart sonrası bekleyen onaylar korunur)
+                    CREATE TABLE IF NOT EXISTS workflow_sessions (
+                        thread_id TEXT PRIMARY KEY,
+                        tenant_id TEXT NOT NULL,
+                        product_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        current_step TEXT NOT NULL,
+                        mode TEXT NOT NULL DEFAULT 'offline',
+                        initiated_by_user_id TEXT,
+                        approved_by_user_id TEXT,
+                        payload_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+
+                    -- 10. Denetim Kayıtları (Audit Events: kim, ne, ne zaman, neden)
+                    CREATE TABLE IF NOT EXISTS audit_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        tenant_id TEXT NOT NULL,
+                        actor_user_id TEXT,
+                        action TEXT NOT NULL,
+                        resource_type TEXT NOT NULL,
+                        resource_id TEXT,
+                        reason TEXT,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
                     """
                 )
+                # DB seviyesinde: Aynı şirket ve ürün için EN FAZLA 1 aktif talep!
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_sessions_one_active_per_product
+                    ON workflow_sessions(tenant_id, product_id)
+                    WHERE status IN ('starting', 'awaiting_approval')
+                    """
+                )
+                # Mevcut verilerde geçen her tenant_id için tenants satırını otomatik tamamla (Kural 4)
+                now_backfill = datetime.now(timezone.utc).isoformat()
+                known_names = {
+                    "tenant_alpha": "Alpha Endüstriyel Elektronik A.Ş.",
+                    "tenant_beta": "Beta Medikal Cihazlar Ltd.",
+                }
+                existing_tids: set[str] = set()
+                for tbl in ("products", "suppliers", "supplier_quotes", "purchase_orders", "stock_movements", "users"):
+                    for trow in conn.execute(f"SELECT DISTINCT tenant_id FROM {tbl}").fetchall():
+                        if trow["tenant_id"]:
+                            existing_tids.add(str(trow["tenant_id"]))
+                for etid in sorted(existing_tids):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO tenants (tenant_id, name, created_at) VALUES (?, ?, ?)",
+                        (etid, known_names.get(etid, etid), now_backfill),
+                    )
         finally:
             self._close_if_needed(conn)
 
@@ -664,6 +723,290 @@ class SQLiteRepository(ProcurementRepository):
             finally:
                 self._close_if_needed(conn)
 
+    # ------------------------------------------------------------------
+    # KALICI İŞ AKIŞI OTURUMLARI (WORKFLOW SESSIONS) & AUDIT EVENTS
+    # ------------------------------------------------------------------
+    def recover_stale_starting_workflows(self, max_age_seconds: int = 0) -> int:
+        """
+        Sunucu çökmesi/restart sonrası 'starting' durumunda asılı kalan kayıtları
+        'failed' durumuna çekerek ürünün sonsuza dek kilitli kalmasını engeller.
+        """
+        cutoff_iso = (
+            datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)
+        ).isoformat()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    if max_age_seconds <= 0:
+                        cur = conn.execute(
+                            """
+                            UPDATE workflow_sessions
+                            SET status = 'failed', current_step = 'failed', updated_at = ?
+                            WHERE status = 'starting'
+                            """,
+                            (now_iso,),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE workflow_sessions
+                            SET status = 'failed', current_step = 'failed', updated_at = ?
+                            WHERE status = 'starting' AND updated_at <= ?
+                            """,
+                            (now_iso, cutoff_iso),
+                        )
+                    return int(cur.rowcount)
+            finally:
+                self._close_if_needed(conn)
+
+    def reserve_workflow_session(
+        self,
+        thread_id: str,
+        tenant_id: str,
+        product_id: str,
+        initiated_by_user_id: Optional[str],
+        mode: str = "offline",
+        stale_starting_seconds: int = 60,
+    ) -> dict:
+        """
+        DB partial unique index kullanarak (tenant_id, product_id) için tek aktif
+        talep rezervasyonu yapar. Çökmüş eski 'starting' kayıtlarını önce kurtarır.
+        """
+        tid = _require_tenant_id(tenant_id)
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        cutoff_iso = (now_dt - timedelta(seconds=stale_starting_seconds)).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        UPDATE workflow_sessions
+                        SET status = 'failed', current_step = 'failed', updated_at = ?
+                        WHERE tenant_id = ? AND product_id = ? AND status = 'starting' AND updated_at <= ?
+                        """,
+                        (now_iso, tid, product_id, cutoff_iso),
+                    )
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO workflow_sessions (
+                                thread_id, tenant_id, product_id, status, current_step, mode,
+                                initiated_by_user_id, approved_by_user_id, payload_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, 'starting', 'starting', ?, ?, NULL, '{}', ?, ?)
+                            """,
+                            (thread_id, tid, product_id, mode, initiated_by_user_id, now_iso, now_iso),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ValueError(
+                            f"'{product_id}' ürünü için zaten aktif veya onay bekleyen bir talep var."
+                        ) from exc
+                    conn.commit()
+                    return {
+                        "thread_id": thread_id,
+                        "tenant_id": tid,
+                        "product_id": product_id,
+                        "status": "starting",
+                        "current_step": "starting",
+                        "mode": mode,
+                        "initiated_by_user_id": initiated_by_user_id,
+                        "approved_by_user_id": None,
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                except Exception:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            finally:
+                self._close_if_needed(conn)
+
+    def save_workflow_session(
+        self,
+        thread_id: str,
+        tenant_id: str,
+        product_id: str,
+        status: str,
+        current_step: str,
+        mode: str,
+        initiated_by_user_id: Optional[str],
+        approved_by_user_id: Optional[str],
+        payload: dict,
+    ) -> None:
+        """İş akışı oturumunun güncel özetini SQLite'a kalıcı olarak yazar/günceller."""
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO workflow_sessions (
+                            thread_id, tenant_id, product_id, status, current_step, mode,
+                            initiated_by_user_id, approved_by_user_id, payload_json, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(thread_id) DO UPDATE SET
+                            status = excluded.status,
+                            current_step = excluded.current_step,
+                            mode = excluded.mode,
+                            initiated_by_user_id = COALESCE(excluded.initiated_by_user_id, workflow_sessions.initiated_by_user_id),
+                            approved_by_user_id = COALESCE(excluded.approved_by_user_id, workflow_sessions.approved_by_user_id),
+                            payload_json = excluded.payload_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            thread_id,
+                            tid,
+                            product_id,
+                            status,
+                            current_step,
+                            mode,
+                            initiated_by_user_id,
+                            approved_by_user_id,
+                            payload_json,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+            finally:
+                self._close_if_needed(conn)
+
+    @staticmethod
+    def _row_to_workflow_session(row: sqlite3.Row) -> dict:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        payload.update(
+            {
+                "thread_id": str(row["thread_id"]),
+                "tenant_id": str(row["tenant_id"]),
+                "product_id": str(row["product_id"]),
+                "status": str(row["status"]),
+                "current_step": str(row["current_step"]),
+                "mode": str(row["mode"]),
+                "initiated_by_user_id": row["initiated_by_user_id"],
+                "initiated_by_username": row["initiated_by_user_id"],
+                "approved_by_user_id": row["approved_by_user_id"],
+                "updated_at": str(row["updated_at"]),
+            }
+        )
+        return payload
+
+    def get_workflow_session(self, thread_id: str) -> Optional[dict]:
+        """thread_id'ye göre kalıcı iş akışı oturumunu döndürür."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM workflow_sessions WHERE thread_id = ?",
+                    (thread_id,),
+                ).fetchone()
+                return self._row_to_workflow_session(row) if row is not None else None
+            finally:
+                self._close_if_needed(conn)
+
+    def list_workflow_sessions(self, tenant_id: str) -> list[dict]:
+        """Şirketin tüm iş akışı oturumlarını en yeniden eskiye listeler."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM workflow_sessions
+                    WHERE tenant_id = ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (tid,),
+                ).fetchall()
+                return [self._row_to_workflow_session(r) for r in rows]
+            finally:
+                self._close_if_needed(conn)
+
+    def clear_workflow_sessions(self) -> None:
+        """Yalnızca demo reset sırasında kalıcı oturum özetlerini temizler."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM workflow_sessions")
+            finally:
+                self._close_if_needed(conn)
+
+    def append_audit_event(
+        self,
+        tenant_id: str,
+        actor_user_id: Optional[str],
+        action: str,
+        resource_type: str,
+        resource_id: Optional[str] = None,
+        reason: str = "",
+        details: Optional[dict] = None,
+    ) -> None:
+        """Kim, ne, ne zaman, neden bilgisini audit_events tablosuna kalıcı ekler."""
+        tid = _require_tenant_id(tenant_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO audit_events (
+                            tenant_id, actor_user_id, action, resource_type,
+                            resource_id, reason, details_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tid,
+                            actor_user_id,
+                            action,
+                            resource_type,
+                            resource_id,
+                            reason or "",
+                            json.dumps(details or {}, ensure_ascii=False),
+                            now_iso,
+                        ),
+                    )
+            finally:
+                self._close_if_needed(conn)
+
+    def list_audit_events(self, tenant_id: str, limit: int = 200) -> list[dict]:
+        """Bir şirketin denetim kayıtlarını en yeniden eskiye döndürür."""
+        tid = _require_tenant_id(tenant_id)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, tenant_id, actor_user_id, action, resource_type,
+                           resource_id, reason, details_json, created_at
+                    FROM audit_events
+                    WHERE tenant_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (tid, limit),
+                ).fetchall()
+                out = []
+                for r in rows:
+                    item = dict(r)
+                    try:
+                        item["details"] = json.loads(item.pop("details_json") or "{}")
+                    except (TypeError, ValueError):
+                        item["details"] = {}
+                    out.append(item)
+                return out
+            finally:
+                self._close_if_needed(conn)
+
     def get_product(self, tenant_id: str, product_id: str) -> Optional[Product]:
         """Yalnızca belirtilen tenant_id'ye ait ürünü döndürür."""
         tid = _require_tenant_id(tenant_id)
@@ -824,6 +1167,8 @@ class SQLiteRepository(ProcurementRepository):
         currency: str,
         lead_time_days: int,
         thread_id: Optional[str] = None,
+        initiated_by_user_id: Optional[str] = None,
+        approved_by_user_id: Optional[str] = None,
     ) -> LogisticsOrder:
         """Yeni bir satın alma siparişi oluşturur ve LogisticsOrder modeli döndürür."""
         tid = _require_tenant_id(tenant_id)
@@ -839,6 +1184,8 @@ class SQLiteRepository(ProcurementRepository):
             status="created",
             estimated_delivery_date=(now + timedelta(days=lead_time_days)).strftime("%Y-%m-%d"),
             created_at=now.isoformat(),
+            initiated_by_user_id=initiated_by_user_id,
+            approved_by_user_id=approved_by_user_id,
         )
 
         with self._lock:
@@ -880,8 +1227,9 @@ class SQLiteRepository(ProcurementRepository):
                             """
                             INSERT INTO purchase_orders (
                                 tenant_id, order_id, product_id, supplier_id, quantity,
-                                grand_total, currency, status, estimated_delivery_date, created_at, thread_id
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                grand_total, currency, status, estimated_delivery_date,
+                                created_at, thread_id, initiated_by_user_id, approved_by_user_id
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 order.tenant_id,
@@ -895,6 +1243,8 @@ class SQLiteRepository(ProcurementRepository):
                                 order.estimated_delivery_date,
                                 order.created_at,
                                 thread_id,
+                                order.initiated_by_user_id,
+                                order.approved_by_user_id,
                             ),
                         )
                     except sqlite3.IntegrityError as exc:
@@ -918,11 +1268,31 @@ class SQLiteRepository(ProcurementRepository):
             row = conn.execute(
                 """
                 SELECT order_id, tenant_id, product_id, supplier_id, quantity,
-                       grand_total, currency, status, estimated_delivery_date, created_at
+                       grand_total, currency, status, estimated_delivery_date, created_at,
+                       initiated_by_user_id, approved_by_user_id
                 FROM purchase_orders
                 WHERE tenant_id = ? AND order_id = ?
                 """,
                 (tid, order_id),
+            ).fetchone()
+            return LogisticsOrder(**dict(row)) if row is not None else None
+        finally:
+            self._close_if_needed(conn)
+
+    def get_purchase_order_by_thread(self, tenant_id: str, thread_id: str) -> Optional[LogisticsOrder]:
+        """Belirli bir iş akışı (thread_id) için zaten oluşturulmuş sipariş varsa döndürür."""
+        tid = _require_tenant_id(tenant_id)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT order_id, tenant_id, product_id, supplier_id, quantity,
+                       grand_total, currency, status, estimated_delivery_date, created_at,
+                       initiated_by_user_id, approved_by_user_id
+                FROM purchase_orders
+                WHERE tenant_id = ? AND thread_id = ?
+                """,
+                (tid, thread_id),
             ).fetchone()
             return LogisticsOrder(**dict(row)) if row is not None else None
         finally:
@@ -936,7 +1306,8 @@ class SQLiteRepository(ProcurementRepository):
             rows = conn.execute(
                 """
                 SELECT order_id, tenant_id, product_id, supplier_id, quantity,
-                       grand_total, currency, status, estimated_delivery_date, created_at
+                       grand_total, currency, status, estimated_delivery_date, created_at,
+                       initiated_by_user_id, approved_by_user_id
                 FROM purchase_orders
                 WHERE tenant_id = ?
                 ORDER BY created_at DESC
