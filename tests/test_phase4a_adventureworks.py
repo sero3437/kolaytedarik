@@ -12,11 +12,14 @@ from fastapi.testclient import TestClient
 
 from src.api.app import create_app
 from src.db.repository import SQLiteRepository
+from src.db.seed import seed_database
 
 
 def _copy_prod_db(tmp_path: Path) -> Path:
+    """Canlı data/procurement.db dosyasından etkilenmeyen, temiz tohumlanmış geçici DB üretir."""
     dst = tmp_path / "copy_procurement.db"
-    shutil.copy2("data/procurement.db", dst)
+    repo = SQLiteRepository(db_path=str(dst))
+    seed_database(repo)
     return dst
 
 

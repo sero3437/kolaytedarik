@@ -26,10 +26,10 @@ from src.rag import LocalDeterministicEmbeddingProvider, ingest_contracts, load_
 
 
 def _prepare_anadolu_db(tmp_path: Path) -> Path:
-    """Ana veritabanına dokunmadan geçici bir kopyada tenant_anadolu verisini hazırlar."""
+    """Ana veritabanındaki canlı demo siparişlerinden bağımsız, temiz geçici DB'de tenant_anadolu hazırlar."""
     dst = tmp_path / "phase4b_copy.db"
-    shutil.copy2("data/procurement.db", dst)
     repo = SQLiteRepository(db_path=str(dst))
+    seed_database(repo)
     import_adventureworks_data(repo=repo, data_dir="data/adventureworks")
     return dst
 

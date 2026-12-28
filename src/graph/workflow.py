@@ -159,7 +159,14 @@ def build_procurement_graph(
         return run_contract_agent(state=state, store=store, llm=llm, repo=repo)
 
     def procurement_node(state: ProcurementState) -> dict:
-        return run_procurement_agent(state=state, repo=repo, llm=llm)
+        return run_procurement_agent(
+            state=state,
+            repo=repo,
+            llm=llm,
+            store=store,
+            initial_max_lead_time_days=initial_max_lead_time_days,
+            retry_lead_time_step_days=retry_lead_time_step_days,
+        )
 
     def prepare_retry_node(state: ProcurementState) -> dict:
         next_retry = state.get("retry_count", 0) + 1

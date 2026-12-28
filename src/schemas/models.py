@@ -145,6 +145,22 @@ class SupplierComparisonItem(BaseModel):
     reliability_score: float = Field(..., ge=0.0, le=5.0)
     status: Literal["selected", "alternative", "over_budget", "filtered_out"]
     reason: str = Field(..., min_length=1)
+    # --- Faz 6A: Şeffaf karşılaştırma için opsiyonel ek alanlar (geriye dönük uyumlu) ---
+    currency: str = Field(default="TRY", min_length=1)
+    subtotal: Optional[float] = Field(default=None, ge=0)
+    discount_amount: Optional[float] = Field(default=None, ge=0)
+    net_total: Optional[float] = Field(default=None, ge=0)
+    tax_rate: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    tax_amount: Optional[float] = Field(default=None, ge=0)
+    valid_until: Optional[str] = Field(default=None)
+    contract_citations: list[str] = Field(default_factory=list)
+    discount_note: Optional[str] = Field(default=None)
+    stock_arrives_in_time: Optional[bool] = Field(default=None)
+    cheaper_than_selected: bool = Field(default=False)
+    is_cheapest: bool = Field(default=False)
+    is_fastest: bool = Field(default=False)
+    is_most_reliable: bool = Field(default=False)
+    elimination_reasons: list[str] = Field(default_factory=list)
 
 
 class PurchaseRecommendation(BaseModel):
@@ -167,6 +183,11 @@ class PurchaseRecommendation(BaseModel):
         default_factory=list,
         description="Yarıştırılan ve elenen tüm aday tedarikçilerin karşılaştırma tablosu",
     )
+    # --- Faz 6A: Seçim kuralı ve karar anında uygulanan sınırlar ---
+    selection_rule: Optional[str] = Field(default=None)
+    max_lead_time_days: Optional[int] = Field(default=None, gt=0)
+    unit_budget_limit: Optional[float] = Field(default=None, gt=0)
+    max_total_budget: Optional[float] = Field(default=None, gt=0)
 
 
 class ApprovalDecision(BaseModel):

@@ -687,6 +687,231 @@ th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
   flex-shrink: 0;
 }
 
+/* --- PARÇA 6A: ŞEFFAF TEKLİF KARŞILAŞTIRMA & HESABI GÖSTER --- */
+.verification-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.verification-pill.verified {
+  color: var(--success);
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.08);
+}
+.verification-pill.outdated {
+  color: var(--warning);
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.comparison-warning-box {
+  margin: 8px 0;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.comparison-warning-box.danger {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.comparison-details {
+  margin: 10px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.comparison-details > summary {
+  cursor: pointer;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.comparison-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.comparison-details > summary::after {
+  content: "Aç ▾";
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.comparison-details[open] > summary::after {
+  content: "Kapat ▴";
+}
+
+.comparison-details[open] > summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.comparison-body {
+  padding: 12px 14px;
+}
+
+.comparison-meta-box {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  display: grid;
+  gap: 4px;
+}
+
+.comparison-limits-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.comparison-limits-row strong {
+  color: var(--text);
+}
+
+.comparison-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.comparison-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.comparison-table th,
+.comparison-table td {
+  padding: 8px 9px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.comparison-table th {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: var(--bg-soft);
+}
+
+.comparison-table tr.is-selected {
+  background: rgba(34, 197, 94, 0.07);
+}
+
+.comparison-table tr.is-eliminated {
+  background: rgba(148, 163, 184, 0.05);
+}
+
+.comp-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.comp-tag {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--bg-soft);
+  white-space: nowrap;
+}
+
+.comp-tag.cheapest { border-color: rgba(34, 197, 94, 0.5); color: var(--success); }
+.comp-tag.fastest { border-color: rgba(56, 189, 248, 0.5); color: var(--accent); }
+.comp-tag.reliable { border-color: rgba(168, 85, 247, 0.5); color: var(--purple); }
+
+.calc-details {
+  margin-top: 5px;
+}
+
+.calc-details > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.calc-breakdown-box {
+  margin-top: 5px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.calc-breakdown-box .calc-note {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.history-comparison-details {
+  margin-top: 2px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.history-comparison-details > summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.history-comparison-details[open] > summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.history-comp-row td,
+.myreq-comp-row td {
+  padding-top: 0;
+  border-top: none;
+  max-width: 100%;
+  min-width: 0;
+}
+
 /* --- PARÇA 3C: TELEFON UYUMLULUĞU (<= 768px / 375px), MASAÜSTÜ (1440px) DEĞİŞMEZ --- */
 @media (max-width: 768px) {
   .app-shell {
@@ -899,6 +1124,97 @@ th { color: var(--text-muted); font-weight: 600; font-size: 12px; }
   }
 
   #page-history .table-wrap td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+  }
+
+  /* 375px Karşılaştırma Tablosu: Her teklif ayrı kart olarak okunur (yana kaydırma yok) */
+  .comparison-details,
+  .history-comparison-details,
+  .comparison-body,
+  .comparison-meta-box,
+  .calc-breakdown-box {
+    max-width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .comparison-details > summary,
+  .calc-details > summary,
+  .history-comparison-details > summary {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+
+  .comparison-body {
+    padding: 10px;
+  }
+
+  .comparison-table-wrap {
+    overflow-x: visible;
+    max-width: 100%;
+  }
+
+  .comparison-table,
+  .comparison-table thead,
+  .comparison-table tbody,
+  .comparison-table tr,
+  .comparison-table td {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0 !important;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .history-comp-row,
+  .myreq-comp-row {
+    padding: 0 !important;
+    border: none !important;
+    background: transparent !important;
+  }
+
+  .history-comp-row > td::before,
+  .myreq-comp-row > td::before {
+    display: none !important;
+  }
+
+  .history-comp-row > td,
+  .myreq-comp-row > td {
+    padding: 0 !important;
+  }
+
+  .comparison-table thead {
+    display: none;
+  }
+
+  .comparison-table tr {
+    background: var(--bg-soft);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+  }
+
+  .comparison-table td {
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    padding: 5px 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .comparison-table td:last-child {
+    border-bottom: none;
+  }
+
+  .comparison-table td::before {
     content: attr(data-label);
     display: block;
     font-size: 11px;

@@ -52,6 +52,8 @@ class ProcurementState(TypedDict):
     # Annotated[AsılTip, BirleştirmeKuralı]: Paralel dallar aynı anda yazdığında liste birleşir.
     audit_log: Annotated[list[str], operator.add]
     errors: Annotated[list[str], operator.add]
+    # Faz 6A: Tüm teklifler elense bile karşılaştırma tablosunu ve sınırları saklar
+    comparison_snapshot: Optional[dict]
 
 
 def create_initial_state(
@@ -81,4 +83,5 @@ def create_initial_state(
         status="in_progress",
         audit_log=[f"Süreç başlatıldı: tenant={tenant_id}, product={product_id}, neden={trigger_reason}"],
         errors=[],
+        comparison_snapshot=None,
     )

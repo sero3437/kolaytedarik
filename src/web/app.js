@@ -497,6 +497,8 @@ function clearAuthSession() {
   localStorage.removeItem("procureai_token");
   localStorage.removeItem("procureai_session");
   clearSensitiveFormFields();
+  clearDecisionFeedback();
+  clearAlert();
   if (els.usersTableBody) {
     els.usersTableBody.innerHTML = "";
   }
@@ -734,6 +736,7 @@ async function performLogin(email, password, quickLogin = false) {
     }
     state.activeThreadId = null;
     clearSensitiveFormFields();
+    clearDecisionFeedback();
     applyAuthSession(data);
     clearAlert();
     if (state.mustChangePassword) {
@@ -913,6 +916,170 @@ function renderProducts(products) {
   });
 }
 
+function getComparisonStatusBadge(status) {
+  if (status === "selected") return `<span class="badge badge-success">Önerildi</span>`;
+  if (status === "alternative") return `<span class="badge badge-info">Alternatif</span>`;
+  if (status === "over_budget") return `<span class="badge badge-danger">Bütçe Dışı</span>`;
+  return `<span class="badge badge-warning">Elendi</span>`;
+}
+
+function buildComparisonPanelHtml(snapshot, opts = {}) {
+  const rows = snapshot?.compared_suppliers || [];
+  if (!rows.length) return "";
+  const qty = snapshot.quantity;
+  const maxLt = snapshot.max_lead_time_days;
+  const unitLimit = snapshot.unit_budget_limit;
+  const maxBudget = snapshot.max_total_budget;
+  const ruleText =
+    snapshot.selection_rule ||
+    "Koşulları sağlayan teklifler arasında KDV dahil en düşük toplam tutar seçilir; tutarlar eşitse güvenilirlik puanı yüksek olan öne geçer.";
+
+  const cheaperEliminated = rows.filter(
+    (r) => r.cheaper_than_selected && r.status !== "selected" && r.status !== "alternative"
+  );
+  const cheaperAlertHtml = cheaperEliminated
+    .map((r) => {
+      const totalTxt = r.grand_total !== null && r.grand_total !== undefined
+        ? formatMoneyTR(r.grand_total, r.currency || "TRY")
+        : `${formatMoneyTR(r.unit_price, r.currency || "TRY")} / birim`;
+      return `
+        <div class="comparison-warning-box">
+          <strong>Elenen daha ucuz teklif var:</strong> ${escapeHtml(r.supplier_name)} (${escapeHtml(totalTxt)}) — ${escapeHtml(r.reason)}
+        </div>`;
+    })
+    .join("");
+
+  const limitsParts = [];
+  if (maxLt !== null && maxLt !== undefined) {
+    limitsParts.push(`<span>Teslim sınırı: <strong>${escapeHtml(maxLt)} gün</strong></span>`);
+  }
+  if (unitLimit !== null && unitLimit !== undefined) {
+    limitsParts.push(`<span>Birim bütçe sınırı: <strong>${escapeHtml(formatMoneyTR(unitLimit, "TRY"))}</strong></span>`);
+  }
+  if (maxBudget !== null && maxBudget !== undefined) {
+    limitsParts.push(`<span>Toplam bütçe sınırı (KDV dahil): <strong>${escapeHtml(formatMoneyTR(maxBudget, "TRY"))}</strong></span>`);
+  }
+  if (qty !== null && qty !== undefined) {
+    limitsParts.push(`<span>Miktar: <strong>${escapeHtml(qty)} adet</strong></span>`);
+  }
+
+  const rowsHtml = rows
+    .map((r) => {
+      const curr = r.currency || "TRY";
+      const badges = [];
+      if (r.is_cheapest) badges.push(`<span class="comp-tag cheapest">En ucuz</span>`);
+      if (r.is_fastest) badges.push(`<span class="comp-tag fastest">En hızlı</span>`);
+      if (r.is_most_reliable) badges.push(`<span class="comp-tag reliable">En güvenilir</span>`);
+      const badgesHtml = badges.length ? `<div class="comp-badges">${badges.join("")}</div>` : "";
+
+      const totalTxt =
+        r.grand_total !== null && r.grand_total !== undefined
+          ? formatMoneyTR(r.grand_total, curr)
+          : `Karşılaştırılamaz (${curr})`;
+      const discTxt =
+        r.discount_rate && Number(r.discount_rate) > 0
+          ? `%${String(r.discount_rate).replace(".", ",")}`
+          : "Yok (%0)";
+      const stockTxt =
+        r.stock_arrives_in_time === true
+          ? "Yetişir"
+          : r.stock_arrives_in_time === false
+          ? "Yetişmeyebilir"
+          : "Bilinmiyor";
+      const relTxt = `${String(Number(r.reliability_score).toFixed(1)).replace(".", ",")} / 5`;
+
+      let calcHtml = "";
+      if (r.subtotal !== null && r.subtotal !== undefined && qty) {
+        const taxRateTxt = r.tax_rate !== null && r.tax_rate !== undefined ? r.tax_rate : 20;
+        const noteText = r.discount_note || "Bu tedarikçi için aktif sözleşme indirimi yok.";
+        calcHtml = `
+          <details class="calc-details">
+            <summary>Hesabı göster</summary>
+            <div class="calc-breakdown-box">
+              <div>${escapeHtml(formatMoneyTR(r.unit_price, curr))} × ${escapeHtml(qty)} adet = <strong>${escapeHtml(formatMoneyTR(r.subtotal, curr))}</strong></div>
+              <div>İndirim (${escapeHtml(discTxt)}): <strong>-${escapeHtml(formatMoneyTR(r.discount_amount || 0, curr))}</strong></div>
+              <div>Net tutar: <strong>${escapeHtml(formatMoneyTR(r.net_total, curr))}</strong></div>
+              <div>KDV (%${escapeHtml(String(taxRateTxt).replace(".", ","))}): <strong>+${escapeHtml(formatMoneyTR(r.tax_amount || 0, curr))}</strong></div>
+              <div>Genel toplam: <strong>${escapeHtml(totalTxt)}</strong></div>
+              <div class="calc-note">${escapeHtml(noteText)}</div>
+            </div>
+          </details>`;
+      } else if (r.discount_note) {
+        calcHtml = `
+          <details class="calc-details">
+            <summary>Hesabı göster</summary>
+            <div class="calc-breakdown-box">
+              <div>${escapeHtml(r.discount_note)}</div>
+            </div>
+          </details>`;
+      }
+
+      const rowCls =
+        r.status === "selected"
+          ? "is-selected"
+          : r.status === "over_budget" || r.status === "filtered_out"
+          ? "is-eliminated"
+          : "";
+
+      return `
+        <tr class="${rowCls}">
+          <td data-label="Tedarikçi">
+            <strong>${escapeHtml(r.supplier_name)}</strong>
+            ${badgesHtml}
+          </td>
+          <td data-label="Birim Fiyat">${escapeHtml(formatMoneyTR(r.unit_price, curr))}</td>
+          <td data-label="İndirim">${escapeHtml(discTxt)}</td>
+          <td data-label="KDV Dahil Toplam">
+            <strong>${escapeHtml(totalTxt)}</strong>
+            ${calcHtml}
+          </td>
+          <td data-label="Teslim Süresi">${escapeHtml(r.lead_time_days)} gün</td>
+          <td data-label="Stok Yetişir mi?">${escapeHtml(stockTxt)}</td>
+          <td data-label="En Az Alım">${escapeHtml(r.moq)} adet</td>
+          <td data-label="Güvenilirlik">${escapeHtml(relTxt)}</td>
+          <td data-label="Sonuç">
+            ${getComparisonStatusBadge(r.status)}
+            <div class="muted" style="font-size:11.5px; margin-top:4px;">${escapeHtml(r.reason || "")}</div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+
+  const summaryLabel = opts.summaryLabel || `Tüm teklifleri karşılaştır (${rows.length} teklif)`;
+  const openAttr = opts.open ? " open" : "";
+  const detailsCls = opts.compact ? "history-comparison-details" : "comparison-details";
+
+  return `
+    <details class="${detailsCls}"${openAttr}>
+      <summary>${escapeHtml(summaryLabel)}</summary>
+      <div class="comparison-body">
+        <div class="comparison-meta-box">
+          <div><strong>Seçim kuralı:</strong> ${escapeHtml(ruleText)}</div>
+          <div class="comparison-limits-row">${limitsParts.join("")}</div>
+        </div>
+        ${cheaperAlertHtml}
+        <div class="comparison-table-wrap">
+          <table class="comparison-table">
+            <thead>
+              <tr>
+                <th>Tedarikçi</th>
+                <th>Birim Fiyat</th>
+                <th>İndirim</th>
+                <th>KDV Dahil Toplam</th>
+                <th>Teslim Süresi</th>
+                <th>Stok Yetişir mi?</th>
+                <th>En Az Alım</th>
+                <th>Güvenilirlik</th>
+                <th>Sonuç</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    </details>`;
+}
+
 function renderMyRequests() {
   if (!els.myRequestsPanel || !els.myRequestsBody) return;
   const isApproverOrAdmin = state.role === "approver" || state.role === "admin";
@@ -964,6 +1131,13 @@ function renderMyRequests() {
                   : s.status === "awaiting_approval"
                   ? "Yetkili onayı bekleniyor."
                   : "Tamamlandı.";
+              const compRow =
+                s.status === "failed" && s.comparison_snapshot?.compared_suppliers?.length
+                  ? `<tr class="myreq-comp-row"><td colspan="5">${buildComparisonPanelHtml(s.comparison_snapshot, {
+                      summaryLabel: `Elenen teklifleri karşılaştır (${s.comparison_snapshot.compared_suppliers.length} teklif)`,
+                      open: true,
+                    })}</td></tr>`
+                  : "";
               return `
                 <tr>
                   <td><strong>${escapeHtml(s.product_name || "Bilinmiyor")}</strong></td>
@@ -971,7 +1145,7 @@ function renderMyRequests() {
                   <td>${escapeHtml(total)}</td>
                   <td>${statusBadgeHtml(s.status)}</td>
                   <td class="${s.status === "failed" ? "" : "muted"}" style="${s.status === "failed" ? "color:var(--danger);" : ""}">${escapeHtml(detailText)}</td>
-                </tr>`;
+                </tr>${compRow}`;
             })
             .join("")}
         </tbody>
@@ -1227,8 +1401,34 @@ function renderActiveSession() {
             ? `Sipariş açılmaz; ürün yaklaşık ${String(stockDays).replace(".", ",")} gün içinde tükenme riski taşır.`
             : "Sipariş açılmaz; stok durumu takip edilmelidir.";
 
+        const isOutdated = s.verification_status === "outdated";
+        const isCheckFailed = s.verification_status === "check_failed";
+        const isVerified = s.verification_status === "verified";
+        const verifyPillHtml = isVerified
+          ? `<span class="verification-pill verified">✓ Kontrol edildi</span>`
+          : isCheckFailed
+          ? `<span class="verification-pill outdated">! Kontrol edilemedi</span>`
+          : isOutdated
+          ? `<span class="verification-pill outdated">! Yeniden kontrol gerekli</span>`
+          : "";
+        const outdatedBannerHtml = isCheckFailed
+          ? `<div class="comparison-warning-box danger"><strong>Şu anda kontrol edilemedi:</strong> Güvenlik nedeniyle onay geçici olarak kapalıdır. Talep iptal edilmedi; lütfen daha sonra tekrar deneyin.</div>`
+          : isOutdated
+          ? `<div class="comparison-warning-box danger"><strong>Onay engellendi:</strong> ${escapeHtml(s.verification_message || "Teklif bilgileri değişti.")} Yeni karşılaştırma başlatın veya bu talebi reddedin.</div>`
+          : "";
+        const comparisonSnapshot = s.live_comparison || s.comparison_snapshot || (rec?.compared_suppliers ? {
+          quantity: rec.quantity,
+          max_lead_time_days: rec.max_lead_time_days,
+          unit_budget_limit: rec.unit_budget_limit,
+          max_total_budget: rec.max_total_budget,
+          selection_rule: rec.selection_rule,
+          compared_suppliers: rec.compared_suppliers,
+        } : null);
+        const comparisonHtml = comparisonSnapshot ? buildComparisonPanelHtml(comparisonSnapshot) : "";
+
         const isOwnBlocked = s.is_mine && !canSelfApproveDemo;
         const showButtons = canApproveRole && !isOwnBlocked && rec;
+        const approveDisabled = state.decisionInFlight || isCheckFailed || (isOutdated && !(view && view.isOverride));
         const supplierSelectHtml =
           showButtons && view && view.eligible.length > 1
             ? `<div class="supplier-override-row">
@@ -1249,7 +1449,7 @@ function renderActiveSession() {
             : "";
         const actionsHtml = showButtons
           ? `<div style="display:flex; gap:10px; flex-wrap:wrap;">
-               <button class="btn btn-success card-approve-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${state.decisionInFlight ? "disabled" : ""}>Onayla</button>
+               <button class="btn btn-success card-approve-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${approveDisabled ? "disabled" : ""}>Onayla</button>
                <button class="btn btn-danger card-reject-btn" type="button" data-thread="${escapeHtml(s.thread_id)}" ${state.decisionInFlight ? "disabled" : ""}>Reddet</button>
              </div>`
           : `<span class="muted" style="font-size:12.5px;">${
@@ -1271,8 +1471,13 @@ function renderActiveSession() {
                 <h3 class="approval-product-title">${escapeHtml(productName)}${overrideBadge}</h3>
                 <div class="muted" style="font-size:12.5px;">${escapeHtml(s.is_mine ? "Başlattığınız talep onay bekliyor" : "Onayınızı bekleyen satın alma talebi")}</div>
               </div>
-              <span class="badge badge-warning">Onay Bekliyor</span>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                ${verifyPillHtml}
+                <span class="badge badge-warning">Onay Bekliyor</span>
+              </div>
             </div>
+
+            ${outdatedBannerHtml}
 
             <div class="approval-facts-grid">
               <div class="approval-fact">
@@ -1303,6 +1508,8 @@ function renderActiveSession() {
             </div>
 
             ${rec ? buildTradeoffHtml(rec, inv, view?.supplierId) : ""}
+
+            ${comparisonHtml}
 
             <div class="approval-actions-bar">
               <span class="muted" style="font-size:12.5px;">${actionNote}</span>
@@ -1726,6 +1933,12 @@ function renderHistoryTable() {
       if (!detailParts.length) {
         detailParts.push(`<span class="muted">—</span>`);
       }
+      const historyCompRow = d.comparison_snapshot?.compared_suppliers?.length
+        ? `<tr class="history-comp-row"><td colspan="5">${buildComparisonPanelHtml(d.comparison_snapshot, {
+            compact: true,
+            summaryLabel: `Karşılaştırmayı göster (${d.comparison_snapshot.compared_suppliers.length} teklif)`,
+          })}</td></tr>`
+        : "";
       return `
         <tr>
           <td data-label="Tarih" class="muted" style="white-space:nowrap;">${escapeHtml(dateStr)}</td>
@@ -1733,7 +1946,7 @@ function renderHistoryTable() {
           <td data-label="Ürün"><strong>${escapeHtml(ev.product_name || "—")}</strong></td>
           <td data-label="İşlemi Yapan">${escapeHtml(ev.actor_name || "Sistem")}</td>
           <td data-label="Detay / Gerekçe">${detailParts.join("")}</td>
-        </tr>`;
+        </tr>${historyCompRow}`;
     })
     .join("");
 }

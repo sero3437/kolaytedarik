@@ -30,6 +30,7 @@ import time
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
@@ -42,7 +43,11 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
 
 from src.agents.contract_agent import run_contract_agent
-from src.agents.procurement_agent import _match_supplier_contract_benefits
+from src.agents.procurement_agent import (
+    SELECTION_RULE_TR,
+    _match_supplier_contract_benefits,
+    evaluate_live_comparison,
+)
 from src.config.llm_factory import (
     _is_missing_key,
     _sanitize_error_message,
@@ -83,6 +88,7 @@ from src.rag import (
 from src.rag.store import FallbackContractStore
 from src.schemas import ProcurementState
 from src.security import ROLE_PERMISSIONS, RoleType, TenantContext, authorize_tenant_action
+from src.security.recommendation_verifier import verify_recommendation_independently
 
 # Türkiye kalıcı olarak UTC+3 (Europe/Istanbul) kullanır; Windows'ta tzdata yoksa UTC+3'e düşer
 try:
@@ -218,6 +224,21 @@ def _serialize_state(
             errors_list[-1] if errors_list else "Uygun tedarikçi teklifi oluşturulamadı."
         )
 
+    rec_dump = rec.model_dump() if rec is not None else None
+    comp_snapshot = state.get("comparison_snapshot")
+    if comp_snapshot is None and rec_dump is not None:
+        comp_snapshot = {
+            "quantity": rec_dump.get("quantity"),
+            "max_lead_time_days": rec_dump.get("max_lead_time_days") or (10 + int(state.get("retry_count", 0)) * 10),
+            "unit_budget_limit": rec_dump.get("unit_budget_limit"),
+            "max_total_budget": rec_dump.get("max_total_budget"),
+            "days_until_stockout": inv.days_until_stockout if inv is not None else None,
+            "selection_rule": rec_dump.get("selection_rule") or SELECTION_RULE_TR,
+            "selected_supplier_id": rec_dump.get("selected_supplier_id"),
+            "selected_supplier_name": rec_dump.get("selected_supplier_name"),
+            "compared_suppliers": rec_dump.get("compared_suppliers") or [],
+        }
+
     return {
         "thread_id": thread_id,
         "tenant_id": state["tenant_id"],
@@ -227,7 +248,8 @@ def _serialize_state(
         "retry_count": state.get("retry_count", 0),
         "mode": mode,
         "inventory_analysis": inv.model_dump() if inv is not None else None,
-        "recommendation": rec.model_dump() if rec is not None else None,
+        "recommendation": rec_dump,
+        "comparison_snapshot": comp_snapshot,
         "approval": app_dec.model_dump() if app_dec is not None else None,
         "logistics_order": order.model_dump() if order is not None else None,
         "failure_reason": failure_reason,
@@ -236,6 +258,88 @@ def _serialize_state(
         "spans": spans,
         "trace_summary": summary,
     }
+
+
+def _extract_comparison_snapshot(session_dict: Optional[dict]) -> Optional[dict]:
+    """Oturum kaydından karar geçmişinde saklanacak şeffaf karşılaştırma özetini çıkarır."""
+    if not session_dict:
+        return None
+    snap = session_dict.get("comparison_snapshot")
+    if isinstance(snap, dict) and snap.get("compared_suppliers"):
+        return snap
+    rec = session_dict.get("recommendation")
+    if isinstance(rec, dict) and rec.get("compared_suppliers"):
+        inv = session_dict.get("inventory_analysis") or {}
+        return {
+            "quantity": rec.get("quantity"),
+            "max_lead_time_days": rec.get("max_lead_time_days") or (10 + int(session_dict.get("retry_count") or 0) * 10),
+            "unit_budget_limit": rec.get("unit_budget_limit"),
+            "max_total_budget": rec.get("max_total_budget"),
+            "days_until_stockout": inv.get("days_until_stockout"),
+            "selection_rule": rec.get("selection_rule") or SELECTION_RULE_TR,
+            "selected_supplier_id": rec.get("selected_supplier_id"),
+            "selected_supplier_name": rec.get("selected_supplier_name"),
+            "compared_suppliers": rec.get("compared_suppliers") or [],
+        }
+    return None
+
+
+def _short_supplier_label(supplier_name: str) -> str:
+    """Sözleşme adı için şirket son eklerini (A.Ş., Ltd., Şti.) sadeleştirir."""
+    cleaned = re.sub(
+        r"\s+(?:A\.?Ş\.?|Ltd\.?|LTD\.?|Şti\.?|ŞTİ\.?|San\.?\s*ve\s*Tic\.?)\s*$",
+        "",
+        str(supplier_name or "").strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    return cleaned or str(supplier_name or "Tedarikçi").strip()
+
+
+def _humanize_single_citation(raw_citation: str, supplier_name: str) -> str:
+    """Ham dosya/kod kaynağını normal kullanıcı için 'Tedarikçi sözleşmesi, Madde X.Y' biçimine çevirir."""
+    raw = str(raw_citation or "").strip()
+    clause_match = re.search(r"Madde[\s_-]*([0-9]+(?:\.[0-9]+)*)", raw, flags=re.IGNORECASE)
+    short_sup = _short_supplier_label(supplier_name)
+    if clause_match:
+        return f"{short_sup} sözleşmesi, Madde {clause_match.group(1)}"
+    if ".md" in raw or "CNT-" in raw:
+        return f"{short_sup} sözleşmesi"
+    return raw
+
+
+def _sanitize_comparison_snapshot_for_role(snapshot: Optional[dict], role: str) -> Optional[dict]:
+    """Admin dışı rollerde .md dosya adı ve CNT- sözleşme kodu yerine sade Türkçe kaynak döndürür."""
+    if not isinstance(snapshot, dict) or role == "admin":
+        return snapshot
+    rows_out = []
+    for row in (snapshot.get("compared_suppliers") or []):
+        r_copy = dict(row)
+        sup_name = str(r_copy.get("supplier_name") or "Tedarikçi")
+        raw_cites = list(r_copy.get("contract_citations") or [])
+        note = r_copy.get("discount_note")
+        if isinstance(note, str) and note:
+            for c_raw in raw_cites:
+                if c_raw and c_raw in note:
+                    note = note.replace(c_raw, _humanize_single_citation(c_raw, sup_name))
+            note = re.sub(
+                r"[A-Za-z0-9_.-]+\.md\s*\|\s*(Madde\s*[0-9]+(?:\.[0-9]+)*)\s*\|\s*CNT-[A-Z0-9-]+",
+                lambda m: f"{_short_supplier_label(sup_name)} sözleşmesi, {m.group(1)}",
+                note,
+                flags=re.IGNORECASE,
+            )
+            note = re.sub(
+                r"[A-Za-z0-9_.-]+\.md#(Madde-[0-9]+(?:\.[0-9]+)*)",
+                lambda m: f"{_short_supplier_label(sup_name)} sözleşmesi, {m.group(1).replace('-', ' ')}",
+                note,
+                flags=re.IGNORECASE,
+            )
+            r_copy["discount_note"] = note
+        if raw_cites:
+            r_copy["contract_citations"] = [
+                _humanize_single_citation(c_raw, sup_name) for c_raw in raw_cites
+            ]
+        rows_out.append(r_copy)
+    return {**snapshot, "compared_suppliers": rows_out}
 
 
 class AppRuntime:
@@ -1250,12 +1354,74 @@ def create_app(
                 enriched["failure_reason"] = specific[-1] if specific else (
                     errs[-1] if errs else "Uygun tedarikçi teklifi oluşturulamadı."
                 )
-            if ctx.role == "admin":
-                tenant_sessions.append(enriched)
-            else:
+            # Faz 6A: Onay bekleyen her talep BAĞIMSIZ doğrulayıcıyla kontrol edilir.
+            # Bir talebin sözleşme araması hata verirse tüm dashboard 500 dönmez; yalnızca o kart etkilenir.
+            if enriched.get("status") == "awaiting_approval" and enriched.get("recommendation"):
+                rec_d = enriched["recommendation"]
+                prod_id_d = enriched["product_id"]
+                rec_qty_d = int(rec_d.get("quantity") or 0)
+                max_lt_d = int(rec_d.get("max_lead_time_days") or (10 + int(enriched.get("retry_count") or 0) * 10))
+                inv_d = enriched.get("inventory_analysis")
+                inv_obj_d = InventoryAnalysis(**inv_d) if isinstance(inv_d, dict) else None
+                try:
+                    verify_res = verify_recommendation_independently(
+                        repo=runtime.repo,
+                        store=runtime.store,
+                        tenant_id=tenant_id,
+                        product_id=prod_id_d,
+                        recommendation=rec_d,
+                        max_lead_time_days=max_lt_d,
+                    )
+                    enriched["verification_status"] = verify_res["status"]
+                    enriched["verification_message"] = verify_res["message"]
+                    try:
+                        live_eval = evaluate_live_comparison(
+                            repo=runtime.repo,
+                            store=runtime.store,
+                            tenant_id=tenant_id,
+                            product_id=prod_id_d,
+                            quantity=max(1, rec_qty_d),
+                            max_lead_time_days=max_lt_d,
+                            inventory_analysis=inv_obj_d,
+                        )
+                        live_snap = live_eval.get("comparison_snapshot")
+                        enriched["live_comparison"] = live_snap
+                        if live_snap:
+                            enriched["comparison_snapshot"] = live_snap
+                    except Exception as live_exc:
+                        # Tablo yenileme hatası bağımsız doğrulayıcının kararını gizlememeli
+                        logging.getLogger(__name__).warning(
+                            "Canlı karşılaştırma tablosu yenilenemedi (thread=%s): %s: %s",
+                            enriched.get("thread_id"),
+                            type(live_exc).__name__,
+                            _sanitize_error_message(live_exc),
+                        )
+                        enriched["live_comparison"] = None
+                except Exception as exc:
+                    logging.getLogger(__name__).error(
+                        "Öneri doğrulama başarısız (thread=%s): %s: %s",
+                        enriched.get("thread_id"),
+                        type(exc).__name__,
+                        _sanitize_error_message(exc),
+                    )
+                    enriched["verification_status"] = "check_failed"
+                    enriched["verification_message"] = "Şu anda kontrol edilemedi."
+                    enriched["live_comparison"] = None
+
+            if ctx.role != "admin":
+                if enriched.get("comparison_snapshot"):
+                    enriched["comparison_snapshot"] = _sanitize_comparison_snapshot_for_role(
+                        enriched["comparison_snapshot"], ctx.role
+                    )
+                if enriched.get("live_comparison"):
+                    enriched["live_comparison"] = _sanitize_comparison_snapshot_for_role(
+                        enriched["live_comparison"], ctx.role
+                    )
                 tenant_sessions.append(
                     {k: v for k, v in enriched.items() if k not in ("spans", "trace_summary")}
                 )
+            else:
+                tenant_sessions.append(enriched)
 
         return {
             "tenant": tenant_info,
@@ -1386,9 +1552,19 @@ def create_app(
                         resource_type="workflow",
                         resource_id=thread_id,
                         reason=serialized.get("failure_reason") or "Uygun tedarikçi teklifi bulunamadı.",
-                        details={"product_id": payload.product_id},
+                        details={
+                            "product_id": payload.product_id,
+                            "comparison_snapshot": _extract_comparison_snapshot(serialized),
+                        },
                     )
                 runtime.sessions[thread_id] = serialized
+                if ctx.role != "admin" and serialized.get("comparison_snapshot"):
+                    return {
+                        **serialized,
+                        "comparison_snapshot": _sanitize_comparison_snapshot_for_role(
+                            serialized["comparison_snapshot"], ctx.role
+                        ),
+                    }
                 return serialized
             except Exception as exc:
                 # Hata olursa rezervasyonu 'failed' olarak kapat ki ürün sonsuza dek kilitli kalmasın
@@ -1515,7 +1691,10 @@ def create_app(
                         resource_type="workflow",
                         resource_id=thread_id,
                         reason=reason_text,
-                        details={"product_id": prod_id_local},
+                        details={
+                            "product_id": prod_id_local,
+                            "comparison_snapshot": _extract_comparison_snapshot(existing),
+                        },
                     )
                     runtime.sessions[thread_id] = existing
                     graph_config_local = {"configurable": {"thread_id": thread_id}}
@@ -1625,17 +1804,32 @@ def create_app(
                             if isinstance(inv_snapshot, dict)
                             else None
                         )
-                        recheck_contract = run_contract_agent(
-                            state={
-                                "tenant_id": ctx.tenant_id,
-                                "product_id": prod_id,
-                                "supplier_quotes": [target_quote],
-                                "inventory_analysis": inv_obj,
-                            },
-                            store=runtime.store,
-                            llm=None,
-                            repo=runtime.repo,
-                        )
+                        try:
+                            recheck_contract = run_contract_agent(
+                                state={
+                                    "tenant_id": ctx.tenant_id,
+                                    "product_id": prod_id,
+                                    "supplier_quotes": [target_quote],
+                                    "inventory_analysis": inv_obj,
+                                },
+                                store=runtime.store,
+                                llm=None,
+                                repo=runtime.repo,
+                            )
+                        except Exception as exc:
+                            logging.getLogger(__name__).error(
+                                "Alternatif tedarikçi sözleşme kontrolü başarısız (thread=%s): %s: %s",
+                                thread_id,
+                                type(exc).__name__,
+                                _sanitize_error_message(exc),
+                            )
+                            raise HTTPException(
+                                status_code=503,
+                                detail=(
+                                    "Teklif ve sözleşme kontrolü şu anda yapılamadığı için onay işlemi "
+                                    "tamamlanamadı. Talep iptal edilmedi; lütfen daha sonra tekrar deneyin."
+                                ),
+                            ) from exc
                         fresh_discount, fresh_citations, _ = _match_supplier_contract_benefits(
                             supplier_id=target_sup_id,
                             clauses=recheck_contract.get("contract_clauses") or [],
@@ -1806,37 +2000,40 @@ def create_app(
                                     f"Sipariş miktarı ({rec_qty}) güncel MOQ ({quote_now.moq}) altında kaldı."
                                 )
 
-                            inv_snapshot = existing.get("inventory_analysis")
-                            inv_obj = (
-                                InventoryAnalysis(**inv_snapshot)
-                                if isinstance(inv_snapshot, dict)
-                                else None
-                            )
-                            recheck_contract = run_contract_agent(
-                                state={
-                                    "tenant_id": ctx.tenant_id,
-                                    "product_id": prod_id,
-                                    "supplier_quotes": [quote_now],
-                                    "inventory_analysis": inv_obj,
-                                },
-                                store=runtime.store,
-                                llm=None,
-                                repo=runtime.repo,
-                            )
-                            fresh_discount, _, _ = _match_supplier_contract_benefits(
-                                supplier_id=sel_sup_id,
-                                clauses=recheck_contract.get("contract_clauses") or [],
-                                product_id=prod_id,
-                            )
-                            if abs(fresh_discount - quoted_discount) > 1e-6:
-                                stale_reasons.append(
-                                    f"Sözleşme indirim oranı değişmiş (eski: %{quoted_discount}, güncel: %{fresh_discount})."
-                                )
-
                         if stale_reasons:
                             _cancel_stale_workflow(" ".join(stale_reasons))
 
                         current_grand_total = float(rec_data["cost_breakdown"]["grand_total"])
+                        # Faz 6A: Bağımsız doğrulayıcıyla (run_procurement_agent çağırmadan) yeniden kontrol et
+                        max_lt_check = int(
+                            rec_data.get("max_lead_time_days")
+                            or (10 + int(existing.get("retry_count") or 0) * 10)
+                        )
+                        try:
+                            independent_check = verify_recommendation_independently(
+                                repo=runtime.repo,
+                                store=runtime.store,
+                                tenant_id=ctx.tenant_id,
+                                product_id=prod_id,
+                                recommendation=rec_data,
+                                max_lead_time_days=max_lt_check,
+                            )
+                        except Exception as exc:
+                            logging.getLogger(__name__).error(
+                                "Onay anı bağımsız kontrol başarısız (thread=%s): %s: %s",
+                                thread_id,
+                                type(exc).__name__,
+                                _sanitize_error_message(exc),
+                            )
+                            raise HTTPException(
+                                status_code=503,
+                                detail=(
+                                    "Teklif ve sözleşme kontrolü şu anda yapılamadığı için onay işlemi "
+                                    "tamamlanamadı. Talep iptal edilmedi; lütfen daha sonra tekrar deneyin."
+                                ),
+                            ) from exc
+                        if independent_check["status"] != "verified":
+                            _cancel_stale_workflow(independent_check["message"])
                         if (
                             payload.expected_grand_total is not None
                             and abs(current_grand_total - payload.expected_grand_total) > 0.01
@@ -1886,6 +2083,7 @@ def create_app(
                             details={
                                 "product_id": rejected_payload.get("product_id"),
                                 "order_id": None,
+                                "comparison_snapshot": _extract_comparison_snapshot(rejected_payload),
                             },
                         )
                         runtime.sessions[thread_id] = rejected_payload
@@ -1946,6 +2144,9 @@ def create_app(
             final_rec = serialized.get("recommendation") or {}
             final_cost = final_rec.get("cost_breakdown") or {}
             if payload.decision == "approved" and serialized["status"] == "completed":
+                history_snapshot = _extract_comparison_snapshot(
+                    {**serialized, "recommendation": original_recommendation_snapshot or final_rec}
+                )
                 events_to_write: list[dict] = []
                 if override_info is not None:
                     events_to_write.append(
@@ -1963,6 +2164,7 @@ def create_app(
                                 "selected_supplier_id": override_info["selected_supplier_id"],
                                 "selected_supplier_name": override_info["selected_supplier_name"],
                                 "new_grand_total": override_info["new_grand_total"],
+                                "comparison_snapshot": history_snapshot,
                             },
                         }
                     )
@@ -1979,6 +2181,7 @@ def create_app(
                             "supplier_name": final_rec.get("selected_supplier_name"),
                             "grand_total": final_cost.get("grand_total"),
                             "currency": final_cost.get("currency", "TRY"),
+                            "comparison_snapshot": history_snapshot,
                         },
                     }
                 )
@@ -2022,6 +2225,7 @@ def create_app(
                         "supplier_name": final_rec.get("selected_supplier_name"),
                         "grand_total": final_cost.get("grand_total"),
                         "currency": final_cost.get("currency", "TRY"),
+                        "comparison_snapshot": _extract_comparison_snapshot(serialized),
                     },
                 )
             runtime.sessions[thread_id] = serialized
@@ -2107,6 +2311,10 @@ def create_app(
             if prod_name != "—":
                 clean_details["product_name"] = prod_name
 
+            if ctx.role != "admin" and clean_details.get("comparison_snapshot"):
+                clean_details["comparison_snapshot"] = _sanitize_comparison_snapshot_for_role(
+                    clean_details["comparison_snapshot"], ctx.role
+                )
             events.append(
                 {
                     "id": ev["id"],
