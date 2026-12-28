@@ -38,13 +38,15 @@ class _FakeGeminiEmbedder(EmbeddingProvider):
 
 
 def test_5a_default_model_updated_and_embedding_stable():
-    """gemini-2.5-flash kapatıldığı için varsayılan model gemini-3.5-flash-lite olmalı."""
+    """gemini-2.5-flash kapatıldığı için varsayılan model gemini-3.5-flash-lite, embedding varsayılanı local olmalı."""
     cfg = Settings(_env_file=None)
     assert cfg.gemini_model == "gemini-3.5-flash-lite"
     assert cfg.gemini_embedding_model == "models/gemini-embedding-001"
+    assert cfg.embedding_provider == "local"
     env_example = Path(".env.example").read_text(encoding="utf-8")
     assert "GEMINI_MODEL=gemini-3.5-flash-lite" in env_example
     assert "GEMINI_MODEL=gemini-2.5-flash" not in env_example
+    assert "EMBEDDING_PROVIDER=local" in env_example
 
 
 def test_5a_tests_force_local_embedding_provider_env():

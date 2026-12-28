@@ -152,7 +152,18 @@
       - Cevap Yok (`10`): Correct=`7`, Wrong=`3`, **Süresi dolmuş=`0`**, **Çapraz şirket=`0`**.
     - **Testler:** [test_phase5a_provider_and_eval.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase5a_provider_and_eval.py) (`7/7`) + [test_phase5a_review_fixes.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase5a_review_fixes.py) (`3/3`).
       - `.\.venv\Scripts\pytest.exe -q` → **163 passed in 230.34s (0:03:50)** (`0` hata).
-  - [ ] **Parça 5B** — Canlı Gemini ölçümü (kullanıcı `.env` anahtarı ekleyip onay verince) ve `README.md` düzeltmeleri
+    - **Ek Düzeltmeler (`5740e2a`):** `_live_text_supports_discount` kademe/aralık eşleşmesi (`,(?!\d)` ayrımı + Türkçe yazıyla sayılar + belirsiz eşleşme reddi); `GeminiEmbeddingProvider` doğrudan `google.genai.Client(..., http_options=HttpOptions(timeout=ms, retry_options=attempts=1))`; `FallbackContractStore` `60 sn` cooldown devresi.
+  - [x] **Parça 5B** *(ONAYLANDI & COMMIT EDİLDİ — `feat(phase5b): live Gemini evaluation and README`)*:
+    - **Canlı Gemini bağlantısı:** `.env` anahtarı doğrulandı (değer hiç yazdırılmadı; `.gitignore` aktif). 2 test çağrısı geçti: **`gemini-3.5-flash-lite`** (`8.53s`) ve **`models/gemini-embedding-001`** (`0.86s`, `3072` boyut).
+    - **Sabit `50` soru tek seferlik canlı çalıştırma ([gemini_live_benchmark.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/eval/gemini_live_benchmark.py) → `data/eval/gemini_live_raw_results.json`):**
+      - Toplam çağrı: **`60`** (`2` bağlantı testi dahil; limit `65`) | Tahmini ücretli maliyet: **`$0.01621`** (limit `$0.05`; ücretsiz kotadaysa `$0`) | Yanıtlayan model: **`gemini-3.5-flash-lite`** (`23/23`) | **Kota/ağ hatası: `0`**.
+      - Erişim (`24`; `19/24` soruda havuz `<=5`, yalnızca `RET-04/07/20/22/23` `>5`; rastgele Rank 1: `7,09/24`): Rank1=`17/24` (`%70.8`) vs çevrimdışı `13/24` (`%54.2`), Güvenlik sızıntısı **`0`/`0`** *(çevrimdışından kötü olan: `RET-20`, `2 → 4`)*.
+      - Çıkarım (`16`): Ham Gemini `15/16` (mevcut `5/6`, yeni `10/10`, `1` yanlış), Doğrulanmış `15/16` (`0` yanlış, `1` kaçırılan — `EXT-06`), **Doğrulayıcının reddettiği doğru cevap: `0`**.
+      - Cevap Yok (`10`): **`0/10`** *(çevrimdışı **`7/10`** — `min_vector_similarity = 0.20` kalibresiz)*, Güvenlik sızıntısı **`0`/`0`**.
+    - **Varsayılan sağlayıcı düzeltmesi:** [settings.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/src/config/settings.py), [.env.example](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/.env.example) ve [test_phase5a_provider_and_eval.py](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/tests/test_phase5a_provider_and_eval.py): **`EMBEDDING_PROVIDER=local`** varsayılan yapıldı; eşik kalibrasyonu gelecek çalışma olarak belgelendi.
+    - **Rapor & README:** [EVAL_RAPORU.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/EVAL_RAPORU.md) ve [README.md](file:///C:/Users/Serhat/OneDrive/Desktop/Bitirme%20Projesi/README.md) havuz uyarısı, küçük tek-koşuluk sınırlılık ve Rank 1 ana ölçütüyle güncellendi.
+    - **Anahtar taraması (depo + git geçmişi):** Gerçek (sahte test dizesi hariç) API anahtarı kalıbı: **Depoda `NO`, Git geçmişinde `NO`**.
+    - **Test Sonucu:** `.\.venv\Scripts\pytest.exe -q` → **167 passed in 270.76s (0:04:30)** (`0` hata).
 
 ## Nasıl Devam Edilir?
 1. Yeni sohbet açıldığında önce bu dosyayı (`PROGRESS.md`) oku.

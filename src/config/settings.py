@@ -63,9 +63,11 @@ class Settings(BaseSettings):
     )
 
     # Sözleşme RAG ve Vektör Veritabanı ayarları
+    # Not: Gemini embedding için 0.20 benzerlik eşiği henüz kalibre edilmediğinden (10/10
+    # cevap-yok sorusunda madde döndürdü) varsayılan sağlayıcı 'local' olarak tutulur.
     embedding_provider: Literal["auto", "gemini", "local"] = Field(
-        default="auto",
-        description="Embedding sağlayıcısı: auto, gemini veya offline/test için local",
+        default="local",
+        description="Embedding sağlayıcısı: varsayılan local (offline/kalibreli); isteğe bağlı auto veya gemini",
     )
     gemini_embedding_model: str = Field(
         default="models/gemini-embedding-001",
