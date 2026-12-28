@@ -18,6 +18,7 @@
 ├── EVAL_RAPORU.md               # Dürüst çevrimdışı + canlı Gemini ölçüm raporu
 ├── PROGRESS.md                  # Faz bazlı geliştirme ve test günlüğü
 ├── pyproject.toml               # Python 3.12+ bağımlılıkları ve pytest ayarları
+├── requirements-lock.txt        # Testlerin geçtiği birebir sabit paket sürümleri (yerel yol yok)
 ├── data/
 │   ├── procurement.db           # Yerel SQLite DB (+ *_checkpoints.db LangGraph kalıcı durumu)
 │   ├── adventureworks/          # Microsoft AdventureWorks (MIT) ham CSV + README_DATA_SOURCE.md
@@ -42,25 +43,59 @@
 
 ---
 
-## Kurulum ve Başlatma
+## Kurulum ve Başlatma (Windows — Adım Adım)
 
-1. **İsteğe bağlı `.env` oluşturma:** `.env.example` dosyasını `.env` olarak kopyalayın. `GEMINI_API_KEY` yoksa veya erişilemezse sistem otomatik olarak **kural tabanlı / çevrimdışı** modda çalışır.
-   - Güncel varsayılan modeller: **`gemini-3.5-flash-lite`** *(`gemini-2.5-flash` 1 Aralık 2026 itibarıyla kapatılıp bu modele yönlendirildi)* ve **`models/gemini-embedding-001`**.
-   - `EMBEDDING_PROVIDER`: **`local` (varsayılan)** | `auto` | `gemini`. Gemini embedding için `0.20` alaka eşiği henüz kalibre edilmediğinden (cevap-yok setinde `10/10` yanlışlıkla madde döndürdüğü için) varsayılan **`local`** tutulur; canlı Gemini ile madde okuma seçeneği kullanılabilir olmaya devam eder. Sağlayıcı değiştiğinde her sağlayıcı ayrı ChromaDB koleksiyonunda tutulduğu için çalışan eski indeks silinmez.
-2. **Sunucuyu başlatma (varsayılan üretim modu `DEMO_MODE=false`):**
-   ```powershell
-   .\.venv\Scripts\uvicorn.exe src.api.app:app --host 127.0.0.1 --port 8000
-   ```
-3. **Jüri sunumu (`DEMO_MODE=true`, çevrimdışı güvenli):**
-   ```powershell
-   $env:DEMO_MODE = "true"
-   $env:EMBEDDING_PROVIDER = "local"
-   .\.venv\Scripts\uvicorn.exe src.api.app:app --host 127.0.0.1 --port 8000
-   ```
-4. **Testleri çalıştırma (her zaman `EMBEDDING_PROVIDER=local` zorlanır):**
-   ```powershell
-   .\.venv\Scripts\pytest.exe -q
-   ```
+### Gereksinimler
+- **Windows** + **Python 3.12** *(testlerin doğrulandığı sürüm: `Python 3.12.16`)*
+- **Git**
+
+### 1. Depoyu klonlayın
+```powershell
+git clone https://github.com/sero3437/kolaytedarik.git
+cd kolaytedarik
+```
+
+### 2. Sanal ortam (`.venv`) oluşturun ve bağımlılıkları kurun
+Testlerin geçtiği birebir sürümler yerel yol içermeden **`requirements-lock.txt`** içinde sabitlenmiştir (`119` paket):
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+```
+*(İsteğe bağlı: `uv` kullanıyorsanız `uv venv --python 3.12 .venv` ve `uv pip install -r requirements-lock.txt` komutları da çalışır.)*
+
+### 3. İsteğe bağlı `.env` ayar dosyası
+Canlı Gemini kullanmak istemiyorsanız bu adımı atlayabilirsiniz; sistem çevrimdışı modda açılır. Ayarları özelleştirmek için `.env.example` dosyasını `.env` olarak kopyalayın:
+- Varsayılan LLM modeli: **`gemini-3.5-flash-lite`** *(`gemini-2.5-flash` 1 Aralık 2026 itibarıyla kapatılıp bu modele yönlendirildi)*.
+- Varsayılan embedding modeli: **`models/gemini-embedding-001`**.
+- `EMBEDDING_PROVIDER`: **`local` (varsayılan)** | `auto` | `gemini`. Gemini embedding için `0.20` alaka eşiği henüz kalibre edilmediğinden (cevap-yok setinde `10/10` yanlışlıkla madde döndürdüğü için) varsayılan **`local`** tutulur; canlı Gemini ile madde okuma seçeneği kullanılabilir olmaya devam eder. Sağlayıcı değiştiğinde her sağlayıcı ayrı ChromaDB koleksiyonunda tutulduğu için çalışan eski indeks silinmez.
+
+### 4. Demo verilerini yükleyin
+```powershell
+.\.venv\Scripts\python.exe -m src.db.seed
+.\.venv\Scripts\python.exe -m src.db.import_adventureworks
+```
+*(Not: `seed` temel Alpha/Beta şirketlerini kurar; `import_adventureworks` ise Microsoft AdventureWorks verisinden kurgusal **Anadolu Bisiklet A.Ş.** şirketini ekler.)*
+
+### 5. Sunucuyu başlatın
+- **Jüri sunumu / demo modu (`DEMO_MODE=true`, internetten bağımsız):**
+  ```powershell
+  $env:DEMO_MODE = "true"
+  $env:EMBEDDING_PROVIDER = "local"
+  .\.venv\Scripts\uvicorn.exe src.api.app:app --host 127.0.0.1 --port 8000
+  ```
+  Tarayıcıda **`http://127.0.0.1:8000`** adresini açın.
+- **Üretim / güvenli mod (`DEMO_MODE=false` varsayılan):**
+  ```powershell
+  $env:DEMO_MODE = "false"
+  .\.venv\Scripts\uvicorn.exe src.api.app:app --host 127.0.0.1 --port 8000
+  ```
+
+### 6. Testleri çalıştırın
+```powershell
+.\.venv\Scripts\pytest.exe -q
+```
+*(Testler `.env` içinde anahtar olsa bile `tests/conftest.py` sayesinde her zaman `EMBEDDING_PROVIDER=local` ile çalışır.)*
 
 ### Yardımcı Komutlar
 - **İlk gerçek şirket + yönetici oluşturma** *(parola `getpass` ile gizli sorulur, varsayılan parola yok, en az 10 karakter)*:

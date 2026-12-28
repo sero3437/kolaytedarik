@@ -1,0 +1,4 @@
+# AdventureWorks ham CSV ve MIT lisans dosyalarında satır sonu dönüşümünü kapat;
+# Windows'ta core.autocrlf=true iken SHA-256 doğrulamasının bozulmasını önler.
+data/adventureworks/*.csv -text
+data/adventureworks/LICENSE -text
